@@ -131,10 +131,10 @@ pub fn run_compile_check(workspace_dir: &Path, file_path: Option<&Path>) -> Comp
     let full_cmd = format!("{} {}", program, args.join(" "));
     let start = Instant::now();
 
-    let output = Command::new(&program)
-        .args(&args)
-        .current_dir(&root_dir)
-        .output();
+    let mut cmd = Command::new(&program);
+    cmd.args(&args).current_dir(&root_dir);
+    crate::security::scrub_sensitive_env(&mut cmd);
+    let output = cmd.output();
 
     let duration_ms = start.elapsed().as_millis();
 

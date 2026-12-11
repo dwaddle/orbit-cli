@@ -26,10 +26,11 @@ impl GitBisect {
     }
 
     pub fn run_automated(workspace: &Path, test_command: &str) -> Result<String> {
-        let out = Command::new("sh")
-            .args(["-c", &format!("git bisect run {}", test_command)])
-            .current_dir(workspace)
-            .output()?;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &format!("git bisect run {}", test_command)])
+            .current_dir(workspace);
+        crate::security::scrub_sensitive_env(&mut cmd);
+        let out = cmd.output()?;
 
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();

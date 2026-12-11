@@ -88,6 +88,9 @@ pub fn export_session_to_org(
     doc.push_str("* 🏁 End of Session Report\n");
     doc.push_str("/Generated autonomously by Orbit CLI (dwaddle/orbit-cli)/\n");
 
+    if let Some(parent) = dest_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
     fs::write(&dest_file, doc)?;
     Ok(dest_file)
 }

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
@@ -56,6 +56,7 @@ impl McpClient {
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::null());
+        cmd.kill_on_drop(true);
 
         let mut child = cmd
             .spawn()
@@ -106,16 +107,68 @@ impl McpClient {
         stdin_guard.flush().await?;
         drop(stdin_guard);
 
+        const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
         let mut reader_guard = self.reader.lock().await;
-        let mut resp_line = String::new();
-        reader_guard.read_line(&mut resp_line).await?;
-
-        let resp: serde_json::Value = serde_json::from_str(&resp_line)?;
-        if let Some(err) = resp.get("error") {
-            return Err(anyhow::anyhow!("MCP Error: {}", err));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(anyhow::anyhow!(
+                    "MCP Timeout waiting for response to '{}' (id={}) on server '{}'",
+                    method,
+                    id,
+                    self.server_name
+                ));
+            }
+            let mut raw_buf = Vec::new();
+            let n = tokio::time::timeout(
+                remaining,
+                (&mut *reader_guard)
+                    .take((MAX_MCP_LINE_BYTES + 1) as u64)
+                    .read_until(b'\n', &mut raw_buf),
+            )
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "MCP Timeout waiting for response to '{}' (id={}) on server '{}'",
+                    method,
+                    id,
+                    self.server_name
+                )
+            })??;
+            if n == 0 {
+                return Err(anyhow::anyhow!(
+                    "MCP server '{}' closed stdout before responding to '{}' (id={})",
+                    self.server_name,
+                    method,
+                    id
+                ));
+            }
+            if raw_buf.len() > MAX_MCP_LINE_BYTES {
+                return Err(anyhow::anyhow!(
+                    "MCP server '{}' response line exceeded {} byte limit",
+                    self.server_name,
+                    MAX_MCP_LINE_BYTES
+                ));
+            }
+            let resp_line = String::from_utf8_lossy(&raw_buf);
+            let trimmed = resp_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let resp: serde_json::Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(_) => continue, // Skip non-JSON log noise on stdout
+            };
+            // Skip server notifications or responses for other request IDs
+            if resp.get("id").and_then(|v| v.as_u64()) != Some(id) {
+                continue;
+            }
+            if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
+                return Err(anyhow::anyhow!("MCP Error: {}", err));
+            }
+            return Ok(resp.get("result").cloned().unwrap_or(json!(null)));
         }
-
-        Ok(resp.get("result").cloned().unwrap_or(json!(null)))
     }
 
     pub async fn initialize(&self) -> Result<()> {
@@ -167,14 +220,33 @@ impl McpClient {
             "arguments": arguments
         });
         let res = self.send_request("tools/call", params).await?;
-        if let Some(content) = res.get("content").and_then(|c| c.as_array()) {
-            let texts: Vec<String> = content
+        let is_error = res
+            .get("isError")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let text_out = if let Some(content) = res.get("content").and_then(|c| c.as_array()) {
+            let parts: Vec<String> = content
                 .iter()
-                .filter_map(|item| item["text"].as_str().map(|s| s.to_string()))
+                .map(|item| {
+                    if let Some(t) = item["text"].as_str() {
+                        t.to_string()
+                    } else {
+                        item.to_string()
+                    }
+                })
                 .collect();
-            return Ok(texts.join("\n"));
+            parts.join("\n")
+        } else {
+            serde_json::to_string_pretty(&res)?
+        };
+        if is_error {
+            return Err(anyhow::anyhow!(
+                "MCP tool '{}' returned error: {}",
+                name,
+                text_out
+            ));
         }
-        Ok(serde_json::to_string_pretty(&res)?)
+        Ok(text_out)
     }
 }
 
@@ -184,9 +256,54 @@ pub fn load_mcp_config() -> Option<McpConfig> {
         .join("openrouter");
     let mcp_path = config_dir.join("mcp.json");
     if mcp_path.exists() {
-        if let Ok(data) = std::fs::read_to_string(&mcp_path) {
-            return serde_json::from_str(&data).ok();
+        match std::fs::read_to_string(&mcp_path) {
+            Ok(data) => match serde_json::from_str(&data) {
+                Ok(cfg) => return Some(cfg),
+                Err(e) => {
+                    eprintln!(
+                        "⚠️  Failed to parse MCP config {}: {}",
+                        mcp_path.display(),
+                        e
+                    );
+                }
+            },
+            Err(e) => {
+                eprintln!(
+                    "⚠️  Failed to read MCP config {}: {}",
+                    mcp_path.display(),
+                    e
+                );
+            }
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_mcp_skips_notifications_and_accepts_error_null() {
+        let cfg = McpServerConfig {
+            command: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                concat!(
+                    "read line; ",
+                    "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/log\",\"params\":{}}'; ",
+                    "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":null,\"result\":{\"protocolVersion\":\"2024-11-05\"}}'; ",
+                    "read notif; ",
+                    "read call_line; ",
+                    "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{\"wrong\":true}}'; ",
+                    "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok-from-mcp\"}]}}'"
+                )
+                .to_string(),
+            ],
+            env: HashMap::new(),
+        };
+        let client = McpClient::spawn("mock-mcp", &cfg).await.unwrap();
+        let out = client.call_tool("ping", json!({})).await.unwrap();
+        assert_eq!(out, "ok-from-mcp");
+    }
 }

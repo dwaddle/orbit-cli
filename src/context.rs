@@ -85,17 +85,28 @@ pub fn auto_prune_context(
         if msg.role == "user" && msg.content.starts_with("[TOOL OUTPUT (") {
             let lines: Vec<&str> = msg.content.lines().collect();
             if lines.len() > 25 || msg.content.len() > 1000 {
-                let header = lines.first().unwrap_or(&"[TOOL OUTPUT]");
-                let head = lines[1..lines.len().min(6)].join("\n");
-                let tail = lines[lines.len().saturating_sub(5)..].join("\n");
-                let pruned_msg = format!(
-                    "{}\n{}\n... [Output pruned: {} lines truncated to save context] ...\n{}",
-                    header,
-                    head,
-                    lines.len().saturating_sub(10),
-                    tail
-                );
-                msg.content = pruned_msg;
+                if lines.len() > 12 {
+                    let header = lines.first().unwrap_or(&"[TOOL OUTPUT]");
+                    let head = lines[1..lines.len().min(6)].join("\n");
+                    let tail = lines[lines.len().saturating_sub(5)..].join("\n");
+                    let head_clamped = crate::security::truncate_utf8(&head, 400);
+                    let tail_clamped = crate::security::truncate_utf8(&tail, 400);
+                    let pruned_msg = format!(
+                        "{}\n{}\n... [Output pruned: {} lines truncated to save context] ...\n{}",
+                        header,
+                        head_clamped,
+                        lines.len().saturating_sub(10),
+                        tail_clamped
+                    );
+                    msg.content = pruned_msg;
+                } else {
+                    let truncated = crate::security::truncate_utf8(&msg.content, 600);
+                    msg.content = format!(
+                        "{}\n... [Output pruned: {} bytes truncated to save context]",
+                        truncated,
+                        msg.content.len().saturating_sub(truncated.len())
+                    );
+                }
                 tool_outputs_compressed += 1;
             }
         }
@@ -114,11 +125,7 @@ pub fn auto_prune_context(
 
         for m in older_messages {
             let snippet = m.content.lines().next().unwrap_or("").trim();
-            let preview = if snippet.len() > 100 {
-                &snippet[..100]
-            } else {
-                snippet
-            };
+            let preview = crate::security::truncate_utf8(snippet, 100);
             summary.push_str(&format!("• {}: {}\n", m.role.to_uppercase(), preview));
         }
 
@@ -269,5 +276,43 @@ mod tests {
         assert!(history[0]
             .content
             .contains("SLIDING-WINDOW CONVERSATION SUMMARY"));
+    }
+
+    #[test]
+    fn test_single_line_large_tool_output_shrinks_and_multibyte_safe() {
+        let big_line = format!("[TOOL OUTPUT (view_file)]:\n{}⚠️end", "x".repeat(5000));
+        let mut history = vec![
+            Message {
+                role: "user".to_string(),
+                content: big_line.clone(),
+            },
+            Message {
+                role: "assistant".to_string(),
+                content: format!("{}⚠️", "a".repeat(99)),
+            },
+            Message {
+                role: "user".to_string(),
+                content: "recent 1".to_string(),
+            },
+            Message {
+                role: "assistant".to_string(),
+                content: "recent 2".to_string(),
+            },
+            Message {
+                role: "user".to_string(),
+                content: "recent 3".to_string(),
+            },
+            Message {
+                role: "assistant".to_string(),
+                content: "recent 4".to_string(),
+            },
+        ];
+
+        let res = auto_prune_context(&mut history, "sys", 50, 0.10);
+        assert!(res.pruned);
+        assert!(
+            history[0].content.len() < big_line.len(),
+            "Single-line tool output must shrink, not double"
+        );
     }
 }

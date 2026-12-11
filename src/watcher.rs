@@ -49,10 +49,10 @@ pub fn run_project_tests(workspace_dir: &Path) -> WatcherTestResult {
     let full_cmd = format!("{} {}", program, args.join(" "));
     let start = Instant::now();
 
-    let output = Command::new(&program)
-        .args(&args)
-        .current_dir(workspace_dir)
-        .output();
+    let mut cmd = Command::new(&program);
+    cmd.args(&args).current_dir(workspace_dir);
+    crate::security::scrub_sensitive_env(&mut cmd);
+    let output = cmd.output();
 
     let duration_ms = start.elapsed().as_millis();
 
@@ -94,6 +94,8 @@ pub fn is_relevant_source_event(path: &Path) -> bool {
 pub struct OrbitWatcher {
     pub workspace_dir: PathBuf,
     pub is_running: Arc<AtomicBool>,
+    active_run: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>>,
+    last_exited: Arc<tokio::sync::Notify>,
 }
 
 impl OrbitWatcher {
@@ -101,21 +103,64 @@ impl OrbitWatcher {
         Self {
             workspace_dir: workspace_dir.to_path_buf(),
             is_running: Arc::new(AtomicBool::new(false)),
+            active_run: Arc::new(std::sync::Mutex::new(None)),
+            last_exited: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
     /// Starts the background watching loop in a separate Tokio task.
+    /// Uses a per-run stop token so rapid stop()/start() cycles cannot let an exiting
+    /// thread clear the newly started watcher's running state.
     pub fn start_background_loop(&self) -> Result<()> {
-        let is_running = Arc::clone(&self.is_running);
-        if is_running.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        is_running.store(true, Ordering::SeqCst);
+        use crate::security::SafeLock;
+        let run_flag = {
+            let mut guard = self.active_run.lock_safe();
+            if let Some(existing) = guard.as_ref() {
+                if existing.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+            }
+            let flag = Arc::new(AtomicBool::new(true));
+            *guard = Some(Arc::clone(&flag));
+            self.is_running.store(true, Ordering::SeqCst);
+            flag
+        };
+        let is_running = Arc::clone(&run_flag);
+        let active_run_for_thread = Arc::clone(&self.active_run);
+        let outer_flag_for_thread = Arc::clone(&self.is_running);
+        let exited_notify = Arc::clone(&self.last_exited);
 
         let workspace = self.workspace_dir.clone();
         let (tx, mut rx) = mpsc::channel(100);
 
+        struct RunningResetGuard {
+            run_flag: Arc<AtomicBool>,
+            active_run: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>>,
+            outer_flag: Arc<AtomicBool>,
+            exited_notify: Arc<tokio::sync::Notify>,
+        }
+        impl Drop for RunningResetGuard {
+            fn drop(&mut self) {
+                use crate::security::SafeLock;
+                self.run_flag.store(false, Ordering::SeqCst);
+                let mut guard = self.active_run.lock_safe();
+                if let Some(curr) = guard.as_ref() {
+                    if Arc::ptr_eq(curr, &self.run_flag) {
+                        *guard = None;
+                        self.outer_flag.store(false, Ordering::SeqCst);
+                    }
+                }
+                self.exited_notify.notify_waiters();
+            }
+        }
+
         std::thread::spawn(move || {
+            let _reset_guard = RunningResetGuard {
+                run_flag: Arc::clone(&is_running),
+                active_run: active_run_for_thread,
+                outer_flag: outer_flag_for_thread,
+                exited_notify,
+            };
             let (event_tx, event_rx) = std::sync::mpsc::channel();
             let mut watcher = match RecommendedWatcher::new(event_tx, Config::default()) {
                 Ok(w) => w,
@@ -147,7 +192,7 @@ impl OrbitWatcher {
         });
 
         let ws_clone = self.workspace_dir.clone();
-        let running_clone = Arc::clone(&self.is_running);
+        let running_clone = Arc::clone(&run_flag);
 
         tokio::spawn(async move {
             println!(
@@ -158,43 +203,64 @@ impl OrbitWatcher {
             );
 
             while running_clone.load(Ordering::SeqCst) {
-                if rx.recv().await.is_some() {
-                    // Debounce rapid bursts: drain any pending notifications in 400ms window
-                    tokio::time::sleep(Duration::from_millis(400)).await;
-                    while rx.try_recv().is_ok() {}
-
-                    println!(
-                        "\n{}",
-                        "🔄 Change detected. Running project test suite...".dimmed()
-                    );
-                    let result = run_project_tests(&ws_clone);
-
-                    if result.success {
-                        println!(
-                            "{}",
-                            format!(
-                                "✅ [PASS] {} (completed in {}ms)",
-                                result.command, result.duration_ms
-                            )
-                            .bold()
-                            .green()
-                        );
-                    } else {
-                        println!(
-                            "{}",
-                            format!(
-                                "❌ [FAIL] {} (exited with error in {}ms)",
-                                result.command, result.duration_ms
-                            )
-                            .bold()
-                            .red()
-                        );
-                        // Print last 10 lines of error diagnostics
-                        let lines: Vec<&str> = result.output.lines().collect();
-                        let start_line = lines.len().saturating_sub(12);
-                        for l in &lines[start_line..] {
-                            println!("   {}", l.red());
+                match rx.recv().await {
+                    Some(()) => {
+                        // Debounce rapid bursts: drain any pending notifications in 400ms window
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        while rx.try_recv().is_ok() {}
+                        if !running_clone.load(Ordering::SeqCst) {
+                            break;
                         }
+
+                        println!(
+                            "\n{}",
+                            "🔄 Change detected. Running project test suite...".dimmed()
+                        );
+                        let ws_for_test = ws_clone.clone();
+                        let result = match tokio::task::spawn_blocking(move || {
+                            run_project_tests(&ws_for_test)
+                        })
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(e) => {
+                                eprintln!("Watcher test task failed: {}", e);
+                                continue;
+                            }
+                        };
+
+                        if result.success {
+                            println!(
+                                "{}",
+                                format!(
+                                    "✅ [PASS] {} (completed in {}ms)",
+                                    result.command, result.duration_ms
+                                )
+                                .bold()
+                                .green()
+                            );
+                        } else {
+                            println!(
+                                "{}",
+                                format!(
+                                    "❌ [FAIL] {} (exited with error in {}ms)",
+                                    result.command, result.duration_ms
+                                )
+                                .bold()
+                                .red()
+                            );
+                            // Print last 12 lines of error diagnostics
+                            let lines: Vec<&str> = result.output.lines().collect();
+                            let start_line = lines.len().saturating_sub(12);
+                            for l in &lines[start_line..] {
+                                println!("   {}", l.red());
+                            }
+                        }
+                    }
+                    None => {
+                        // Sender closed (watcher thread exited or failed); stop cleanly instead of spinning
+                        running_clone.store(false, Ordering::SeqCst);
+                        break;
                     }
                 }
             }
@@ -204,6 +270,10 @@ impl OrbitWatcher {
     }
 
     pub fn stop(&self) {
+        use crate::security::SafeLock;
+        if let Some(flag) = self.active_run.lock_safe().take() {
+            flag.store(false, Ordering::SeqCst);
+        }
         self.is_running.store(false, Ordering::SeqCst);
     }
 }
@@ -279,5 +349,27 @@ mod tests {
         let (cmd, args) = detect_test_command(Path::new("."));
         assert_eq!(cmd, "cargo");
         assert_eq!(args, vec!["test"]);
+    }
+
+    #[tokio::test]
+    async fn test_watcher_stop_restart_per_run_token_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let watcher = OrbitWatcher::new(dir.path());
+        watcher.start_background_loop().unwrap();
+        assert!(watcher.is_running.load(Ordering::SeqCst));
+        let exited = watcher.last_exited.notified();
+        watcher.stop();
+        assert!(!watcher.is_running.load(Ordering::SeqCst));
+        // Immediate restart before the stopped OS thread finishes exiting
+        watcher.start_background_loop().unwrap();
+        // Deterministically wait for the stopped thread's RunningResetGuard::drop to fire
+        tokio::time::timeout(Duration::from_secs(2), exited)
+            .await
+            .expect("Stopped watcher thread should exit deterministically");
+        assert!(
+            watcher.is_running.load(Ordering::SeqCst),
+            "Exiting old watcher thread must not clear newly started watcher state"
+        );
+        watcher.stop();
     }
 }

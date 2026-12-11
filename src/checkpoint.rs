@@ -1,6 +1,8 @@
+use crate::security::SafeLock;
 use anyhow::{anyhow, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -26,26 +28,29 @@ pub struct RollbackResult {
 #[derive(Clone, Default)]
 pub struct CheckpointManager {
     history: Arc<Mutex<Vec<Snapshot>>>,
+    next_id: Arc<AtomicUsize>,
 }
 
 impl CheckpointManager {
     pub fn new() -> Self {
         Self {
             history: Arc::new(Mutex::new(Vec::new())),
+            next_id: Arc::new(AtomicUsize::new(1)),
         }
     }
 
-    /// Records a snapshot of `path` before modification.
-    pub fn record_before_modify(&self, path: &Path, action: &str) -> usize {
-        let mut guard = self.history.lock().unwrap();
-        let id = guard.len() + 1;
+    /// Records a snapshot of `path` before modification, returning an error if an existing
+    /// file cannot be read.
+    pub fn try_record_before_modify(&self, path: &Path, action: &str) -> Result<usize> {
         let existed_before = path.exists();
         let previous_bytes = if existed_before {
-            fs::read(path).ok()
+            Some(fs::read(path)?)
         } else {
             None
         };
 
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.history.lock_safe();
         guard.push(Snapshot {
             id,
             path: path.to_path_buf(),
@@ -55,55 +60,87 @@ impl CheckpointManager {
             timestamp: SystemTime::now(),
         });
 
-        id
+        Ok(id)
     }
 
-    /// Rolls back the most recent snapshot.
-    pub fn rollback_last(&self) -> Result<RollbackResult> {
-        let mut guard = self.history.lock().unwrap();
-        let snapshot = guard
-            .pop()
-            .ok_or_else(|| anyhow!("No checkpoints available to undo"))?;
+    /// Records a snapshot of `path` before modification.
+    pub fn record_before_modify(&self, path: &Path, action: &str) -> usize {
+        match self.try_record_before_modify(path, action) {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!(
+                    "⚠️  Checkpoint capture failed for '{}': {}",
+                    path.display(),
+                    e
+                );
+                0
+            }
+        }
+    }
 
-        if snapshot.existed_before {
-            if let Some(bytes) = snapshot.previous_bytes {
-                if let Some(parent) = snapshot.path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                fs::write(&snapshot.path, &bytes)?;
-                Ok(RollbackResult {
-                    id: snapshot.id,
-                    path: snapshot.path,
-                    restored_bytes: bytes.len(),
-                    was_deleted: false,
-                    action: snapshot.action,
-                })
+    /// Rolls back the most recent snapshot. Pops atomically before disk I/O (preventing
+    /// ABA/concurrent pop races) and restores the snapshot onto the stack if disk I/O fails.
+    pub fn rollback_last(&self) -> Result<RollbackResult> {
+        let snapshot = {
+            let mut guard = self.history.lock_safe();
+            guard
+                .pop()
+                .ok_or_else(|| anyhow!("No checkpoints available to undo"))?
+        };
+
+        let io_result: Result<RollbackResult> = if snapshot.existed_before {
+            if let Some(ref bytes) = snapshot.previous_bytes {
+                (|| {
+                    if let Some(parent) = snapshot.path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&snapshot.path, bytes)?;
+                    Ok(RollbackResult {
+                        id: snapshot.id,
+                        path: snapshot.path.clone(),
+                        restored_bytes: bytes.len(),
+                        was_deleted: false,
+                        action: snapshot.action.clone(),
+                    })
+                })()
             } else {
-                Err(anyhow!(
+                // Corrupt/uncapturable snapshot: already popped so it cannot wedge the stack
+                return Err(anyhow!(
                     "Cannot restore checkpoint #{}: original file existed but could not be captured",
                     snapshot.id
-                ))
+                ));
             }
         } else {
-            // File did not exist before this snapshot; delete newly created file
-            let was_deleted = if snapshot.path.exists() {
-                fs::remove_file(&snapshot.path).is_ok()
-            } else {
-                false
-            };
-            Ok(RollbackResult {
-                id: snapshot.id,
-                path: snapshot.path,
-                restored_bytes: 0,
-                was_deleted,
-                action: snapshot.action,
-            })
+            (|| {
+                let was_deleted = if snapshot.path.exists() {
+                    fs::remove_file(&snapshot.path)?;
+                    true
+                } else {
+                    false
+                };
+                Ok(RollbackResult {
+                    id: snapshot.id,
+                    path: snapshot.path.clone(),
+                    restored_bytes: 0,
+                    was_deleted,
+                    action: snapshot.action.clone(),
+                })
+            })()
+        };
+
+        match io_result {
+            Ok(res) => Ok(res),
+            Err(e) => {
+                // Disk I/O failed (e.g. ENOSPC/EROFS): restore snapshot onto stack
+                self.history.lock_safe().push(snapshot);
+                Err(e)
+            }
         }
     }
 
     /// Lists recent checkpoints.
     pub fn list_checkpoints(&self) -> Vec<Snapshot> {
-        let guard = self.history.lock().unwrap();
+        let guard = self.history.lock_safe();
         guard.clone()
     }
 }
@@ -181,5 +218,21 @@ mod tests {
         assert_eq!(fs::read(&tmp).unwrap(), binary_payload);
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_checkpoint_monotonic_ids_prevent_aba_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        fs::write(&file, "v1").unwrap();
+
+        let mgr = CheckpointManager::new();
+        let id1 = mgr.record_before_modify(&file, "write_file");
+        let id2 = mgr.record_before_modify(&file, "write_file");
+        assert!(id2 > id1);
+
+        let _ = mgr.rollback_last().unwrap();
+        let id3 = mgr.record_before_modify(&file, "write_file");
+        assert!(id3 > id2, "IDs must be strictly monotonic even after pop");
     }
 }

@@ -962,7 +962,7 @@ impl WorkingMemory {
             if let Some(err) = error {
                 let first_line = err.lines().next().unwrap_or(err).trim();
                 let summary = if first_line.len() > 120 {
-                    format!("{}...", &first_line[..120])
+                    format!("{}...", crate::security::truncate_utf8(first_line, 120))
                 } else {
                     first_line.to_string()
                 };
@@ -1315,7 +1315,7 @@ impl MemoryConsolidator {
                                 .unwrap_or(summary)
                                 .trim();
                             let truncated = if first_line.len() > 140 {
-                                format!("{}...", &first_line[..140])
+                                format!("{}...", crate::security::truncate_utf8(first_line, 140))
                             } else {
                                 first_line.to_string()
                             };
@@ -1469,7 +1469,7 @@ impl MemoryConsolidator {
     pub fn summarize_error(err: &str) -> String {
         let first_line = err.lines().next().unwrap_or(err).trim();
         if first_line.len() > 80 {
-            format!("{}...", &first_line[..80])
+            format!("{}...", crate::security::truncate_utf8(first_line, 80))
         } else {
             first_line.to_string()
         }

@@ -120,7 +120,7 @@ impl WorktreeSandbox {
 
     pub fn discard(&self) -> Result<()> {
         if self.path.exists() {
-            let _ = Command::new("git")
+            let wt_out = Command::new("git")
                 .arg("worktree")
                 .arg("remove")
                 .arg("--force")
@@ -129,16 +129,35 @@ impl WorktreeSandbox {
                 .output();
 
             if self.path.exists() {
-                let _ = fs::remove_dir_all(&self.path);
+                fs::remove_dir_all(&self.path).map_err(|e| {
+                    anyhow!(
+                        "Failed to remove worktree directory '{}' (git worktree remove: {:?}): {}",
+                        self.path.display(),
+                        wt_out
+                            .as_ref()
+                            .map(|o| String::from_utf8_lossy(&o.stderr).to_string()),
+                        e
+                    )
+                })?;
             }
         }
 
-        let _ = Command::new("git")
+        let branch_out = Command::new("git")
             .arg("branch")
             .arg("-D")
             .arg(&self.branch)
             .current_dir(&self.repo_root)
-            .output();
+            .output()?;
+        if !branch_out.status.success() {
+            let stderr = String::from_utf8_lossy(&branch_out.stderr);
+            if !stderr.contains("not found") {
+                return Err(anyhow!(
+                    "Failed to delete sandbox branch '{}': {}",
+                    self.branch,
+                    stderr.trim()
+                ));
+            }
+        }
 
         Ok(())
     }

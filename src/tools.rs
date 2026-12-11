@@ -18,7 +18,7 @@ pub async fn execute_tool(tool_name: &str, body: &str, state: &AgentState) -> St
     execute_tool_internal(tool_name, body, state, quiet).await
 }
 
-pub const TOOL_REGEX_PATTERN: &str = r"```tool:(run_command|view_file|write_file|apply_patch|tdd_cycle|invoke_subagent|mcp|code_search|code_outline|git_context|adversarial_review|run_dag|code_grep|code_map|worktree_sandbox|lsp_query|export_session|store_insight)\n([\s\S]*?)```";
+pub const TOOL_REGEX_PATTERN: &str = r"```tool:(run_command|view_file|write_file|apply_patch|tdd_cycle|invoke_subagent|mcp|code_search|code_outline|git_context|adversarial_review|run_dag|code_grep|code_map|worktree_sandbox|lsp_query|export_session|store_insight|genetic_fuzz)\n([\s\S]*?)```";
 
 fn parse_view_file_target(input: &str) -> (&str, Option<usize>, Option<usize>) {
     let ws_parts: Vec<&str> = input.split_whitespace().collect();
@@ -103,6 +103,7 @@ async fn execute_tool_internal(
             }
             let mut cmd_builder = Command::new("bash");
             cmd_builder.arg("-c").arg(cmd);
+            security::scrub_sensitive_env(&mut cmd_builder);
             if state.workspace_dir.is_dir() {
                 cmd_builder.current_dir(&state.workspace_dir);
             }
@@ -185,9 +186,13 @@ async fn execute_tool_internal(
 
             let start = start_line_opt.unwrap_or(1).max(1);
             let max_lines_to_return = 250usize;
-            let end_limit = end_line_opt.unwrap_or(start + max_lines_to_return - 1);
+            let end_limit =
+                end_line_opt.unwrap_or_else(|| start.saturating_add(max_lines_to_return - 1));
             let requested_count = if end_limit >= start {
-                (end_limit - start + 1).min(max_lines_to_return)
+                end_limit
+                    .saturating_sub(start)
+                    .saturating_add(1)
+                    .min(max_lines_to_return)
             } else {
                 max_lines_to_return
             };
@@ -197,12 +202,21 @@ async fn execute_tool_internal(
             let mut total_lines = 0usize;
 
             for line_res in reader.lines() {
+                let line = match line_res {
+                    Ok(l) => l,
+                    Err(e) => {
+                        return format!(
+                            "Failed to read line {} of {}: {}",
+                            current_line + 1,
+                            safe_path.display(),
+                            e
+                        );
+                    }
+                };
                 current_line += 1;
                 total_lines = current_line;
-                if let Ok(line) = line_res {
-                    if current_line >= start && selected_lines.len() < requested_count {
-                        selected_lines.push(format!("{:4} | {}", current_line, line));
-                    }
+                if current_line >= start && selected_lines.len() < requested_count {
+                    selected_lines.push(format!("{:4} | {}", current_line, line));
                 }
             }
 
@@ -263,11 +277,11 @@ async fn execute_tool_internal(
 
             let path_display = safe_path.display().to_string();
 
-            // Interactive diff approval check
+            // Interactive diff approval check (fail-closed on I/O error)
             if state.config.diff_approval_required && !quiet {
                 let existing = fs::read_to_string(&safe_path).unwrap_or_default();
                 let diff = diff_review::generate_unified_diff(&existing, content, &path_display);
-                if !diff_review::prompt_diff_approval(&diff, &path_display).unwrap_or(true) {
+                if !diff_review::prompt_diff_approval(&diff, &path_display).unwrap_or(false) {
                     return format!("Modification to {} was rejected by user.", path_display);
                 }
             }
@@ -278,7 +292,12 @@ async fn execute_tool_internal(
                 .record_before_modify(&safe_path, "write_file");
 
             if let Some(parent) = safe_path.parent() {
-                let _ = fs::create_dir_all(parent);
+                if let Err(e) = fs::create_dir_all(parent) {
+                    return format!(
+                        "Failed to create parent directory for {}: {}",
+                        path_display, e
+                    );
+                }
             }
 
             match fs::write(&safe_path, content) {
@@ -613,12 +632,20 @@ async fn execute_tool_internal(
             if target.is_empty() {
                 target = body.trim();
             }
-            let target_path = if target.is_empty() {
-                &state.workspace_dir
+            let safe_target = if target.is_empty() {
+                state.workspace_dir.clone()
             } else {
-                Path::new(target)
+                match security::WorkspaceSandbox::sanitize_path_with_mode(
+                    Path::new(target),
+                    &state.workspace_dir,
+                    state.config.sandbox_mode,
+                    false,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return format!("Security Sandbox Error: {}", e),
+                }
             };
-            outline::generate_codebase_outline(target_path, 2000)
+            outline::generate_codebase_outline(&safe_target, 2000)
         }
         "git_context" => git_context::execute_git_tool(&state.workspace_dir, body),
         "invoke_subagent" => {
@@ -641,8 +668,9 @@ async fn execute_tool_internal(
             }
 
             let mem_injection = {
-                let ltm_guard = state.long_term_memory.lock_safe();
+                // Canonical lock order: working_memory BEFORE long_term_memory
                 let stm_guard = state.working_memory.lock_safe();
+                let ltm_guard = state.long_term_memory.lock_safe();
                 let mut parts = Vec::new();
                 if let Some(ltm_text) = ltm_guard.format_prompt_injection(&prompt) {
                     parts.push(ltm_text);
@@ -691,8 +719,14 @@ async fn execute_tool_internal(
                 } else if let Some(val) = line.strip_prefix("tool:") {
                     tool = val.trim().to_string();
                 } else if let Some(val) = line.strip_prefix("arguments:") {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(val.trim()) {
-                        args_json = v;
+                    match serde_json::from_str::<serde_json::Value>(val.trim()) {
+                        Ok(v) => args_json = v,
+                        Err(e) => {
+                            return format!(
+                                "Error: Invalid JSON in MCP arguments: {} (must be valid single-line JSON)",
+                                e
+                            );
+                        }
                     }
                 }
             }
@@ -816,23 +850,151 @@ async fn execute_tool_internal(
             if path_str.is_empty() {
                 return "Error: Missing path: for lsp_query".to_string();
             }
-            match lsp::execute_lsp_query(
-                &state.workspace_dir,
+            let safe_lsp_path = match security::WorkspaceSandbox::sanitize_path_with_mode(
                 Path::new(&path_str),
-                line,
-                col,
-                &action,
+                &state.workspace_dir,
+                state.config.sandbox_mode,
+                false,
             ) {
+                Ok(p) => p,
+                Err(e) => return format!("Security Sandbox Error: {}", e),
+            };
+            match lsp::execute_lsp_query(&state.workspace_dir, &safe_lsp_path, line, col, &action) {
                 Ok(res) => res,
                 Err(e) => format!("LSP Query Error: {}", e),
             }
         }
+        "genetic_fuzz" => {
+            let mut action = "evolve".to_string();
+            let mut target = String::new();
+            let mut command: Option<String> = None;
+            let mut cfg = crate::genetic_fuzzer::GeneticConfig::default();
+
+            for l in body.lines() {
+                if let Some(val) = l.strip_prefix("action:") {
+                    action = val.trim().to_lowercase();
+                } else if let Some(val) = l.strip_prefix("target:") {
+                    target = val.trim().to_string();
+                } else if let Some(val) = l.strip_prefix("command:") {
+                    command = Some(val.trim().to_string());
+                } else if let Some(val) = l.strip_prefix("generations:") {
+                    if let Ok(g) = val.trim().parse::<usize>() {
+                        cfg.generations = g;
+                    }
+                } else if let Some(val) = l.strip_prefix("population:") {
+                    if let Ok(p) = val.trim().parse::<usize>() {
+                        cfg.population_size = p;
+                    }
+                } else if let Some(val) = l.strip_prefix("seed:") {
+                    if let Ok(s) = val.trim().parse::<u64>() {
+                        cfg.seed = s;
+                    }
+                }
+            }
+
+            if target.is_empty() {
+                return "Error: Missing target: for genetic_fuzz".to_string();
+            }
+            if target.contains("..")
+                || target.starts_with('/')
+                || target.starts_with('-')
+                || !target.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/')
+                })
+            {
+                return format!(
+                    "Security Sandbox Error: Invalid characters or path in genetic_fuzz target '{}'",
+                    target
+                );
+            }
+            if let Some((file_part, fn_part)) = target.split_once(':') {
+                if fn_part.starts_with('-') {
+                    return format!(
+                        "Security Sandbox Error: Invalid function filter in genetic_fuzz target '{}'",
+                        target
+                    );
+                }
+                if let Err(e) = security::WorkspaceSandbox::sanitize_path_with_mode(
+                    Path::new(file_part),
+                    &state.workspace_dir,
+                    state.config.sandbox_mode,
+                    false,
+                ) {
+                    return format!("Security Sandbox Error: {}", e);
+                }
+            }
+            if let Some(ref cmd_str) = command {
+                if let Err(e) =
+                    security::WorkspaceSandbox::validate_command(cmd_str, state.config.sandbox_mode)
+                {
+                    return format!("Security Sandbox Error: {}", e);
+                }
+            }
+
+            let ws_for_fuzz = state.workspace_dir.clone();
+            let target_for_fuzz = target.clone();
+            let cmd_for_fuzz = command.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::genetic_fuzzer::run_evolve_session(
+                    &ws_for_fuzz,
+                    &target_for_fuzz,
+                    cmd_for_fuzz.as_deref(),
+                    cfg,
+                )
+            })
+            .await
+            {
+                Ok(Ok(report)) => {
+                    if action == "minimize" {
+                        format!(
+                            "{}\n\n{}",
+                            report.format_summary(),
+                            report.minimized.export_rust_tests(&target)
+                        )
+                    } else {
+                        report.format_summary()
+                    }
+                }
+                Ok(Err(e)) => format!("Genetic Fuzzer Error: {}", e),
+                Err(e) => format!("Genetic Fuzzer task panicked: {}", e),
+            }
+        }
         "export_session" => {
             let target = body.trim();
-            let target_path = if target.is_empty() {
-                None
+            let safe_target = if target.is_empty() {
+                if matches!(
+                    state.config.sandbox_mode,
+                    security::SandboxMode::Strict | security::SandboxMode::Workspace
+                ) {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let rel_default = std::path::PathBuf::from(".orbit")
+                        .join("sessions")
+                        .join(format!("orbit_session_{}.org", ts));
+                    match security::WorkspaceSandbox::sanitize_path_with_mode(
+                        &rel_default,
+                        &state.workspace_dir,
+                        state.config.sandbox_mode,
+                        true,
+                    ) {
+                        Ok(p) => Some(p),
+                        Err(e) => return format!("Security Sandbox Error: {}", e),
+                    }
+                } else {
+                    None
+                }
             } else {
-                Some(Path::new(target))
+                match security::WorkspaceSandbox::sanitize_path_with_mode(
+                    Path::new(target),
+                    &state.workspace_dir,
+                    state.config.sandbox_mode,
+                    true,
+                ) {
+                    Ok(p) => Some(p),
+                    Err(e) => return format!("Security Sandbox Error: {}", e),
+                }
             };
             let snap = state.metrics.snapshot().await;
             let export_turns: Vec<export::ExportTurn> = state
@@ -850,7 +1012,7 @@ async fn execute_tool_internal(
                 snap.total_cost_usd,
                 &state.workspace_dir,
                 &state.config.active_model,
-                target_path,
+                safe_target.as_deref(),
             ) {
                 Ok(p) => format!("Session exported to Org-mode: {}", p.display()),
                 Err(e) => format!("Export failed: {}", e),

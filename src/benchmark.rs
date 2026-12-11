@@ -41,11 +41,10 @@ impl BenchmarkRunner {
 
         for _ in 0..iterations {
             let start = Instant::now();
-            let status = Command::new("sh")
-                .arg("-c")
-                .arg(command_str)
-                .current_dir(workspace)
-                .output()?;
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(command_str).current_dir(workspace);
+            crate::security::scrub_sensitive_env(&mut cmd);
+            let status = cmd.output()?;
 
             let elapsed = start.elapsed().as_secs_f64() * 1000.0;
             if !status.status.success() {

@@ -75,7 +75,7 @@ impl RepoMap {
                 }
 
                 let sig = if sym.signature.len() > 80 {
-                    format!("{}...", &sym.signature[..77])
+                    format!("{}...", crate::security::truncate_utf8(&sym.signature, 77))
                 } else {
                     sym.signature.clone()
                 };

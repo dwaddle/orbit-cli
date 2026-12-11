@@ -156,9 +156,20 @@ fn collect_file_tree(current_dir: &Path, base_dir: &Path, depth: usize, out: &mu
     }
 }
 
+struct TuiTerminalGuard;
+
+impl Drop for TuiTerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, LeaveAlternateScreen, crossterm::cursor::Show);
+    }
+}
+
 /// Runs the fullscreen Ratatui TUI mode for Orbit CLI.
 pub async fn run_tui(state: &mut AgentState) -> Result<()> {
     enable_raw_mode()?;
+    let _terminal_guard = TuiTerminalGuard;
     let mut stdout = io::stdout();
     execute!(
         stdout,
@@ -174,14 +185,9 @@ pub async fn run_tui(state: &mut AgentState) -> Result<()> {
 
     let res = tui_event_loop(&mut terminal, &mut app, state).await;
 
-    // Restore terminal safely
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        crossterm::cursor::Show
-    )?;
-    terminal.show_cursor()?;
+    // Restore terminal safely (guard also restores on early error/unwind)
+    drop(terminal);
+    drop(_terminal_guard);
 
     res
 }
@@ -271,11 +277,23 @@ async fn submit_input(
             input.strip_prefix("/exec ").unwrap_or("").trim()
         };
         if !shell_cmd.is_empty() {
+            if let Err(err_msg) = crate::security::WorkspaceSandbox::validate_command(
+                shell_cmd,
+                state.config.sandbox_mode,
+            ) {
+                state.history.push(crate::Message {
+                    role: "system".to_string(),
+                    content: format!("❌ Sandbox Violation: {}", err_msg),
+                });
+                app.auto_scroll = true;
+                return Ok(());
+            }
             let mut cmd_builder = std::process::Command::new("bash");
             cmd_builder
                 .arg("-c")
                 .arg(shell_cmd)
                 .current_dir(&state.workspace_dir);
+            crate::security::scrub_sensitive_env(&mut cmd_builder);
             if let Ok(path_var) = std::env::var("PATH") {
                 let home = std::env::var("HOME").unwrap_or_default();
                 cmd_builder.env(
@@ -298,7 +316,7 @@ async fn submit_input(
                     if !stderr.is_empty() {
                         res.push_str(&format!("STDERR:\n{}\n", stderr.trim_end()));
                     }
-                    res
+                    state.secret_redactor.redact(&res)
                 }
                 Err(e) => format!("Failed to execute command: {}", e),
             };

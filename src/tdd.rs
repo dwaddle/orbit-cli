@@ -207,17 +207,28 @@ fn apply_embedded_tools(response: &str, workspace_dir: &Path) -> Result<()> {
         let body = &cap[1];
         let mut parts = body.trim_start().splitn(2, '\n');
         let path_str = parts.next().unwrap_or("").trim();
-        let content = parts.next().unwrap_or("");
+        let content = parts.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid TDD write_file payload for '{}': missing newline and file content",
+                path_str
+            )
+        })?;
         if !path_str.is_empty() {
-            let full_path = workspace_dir.join(path_str);
-            if let Some(parent) = full_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            let safe_path = crate::security::WorkspaceSandbox::sanitize_path_with_mode(
+                Path::new(path_str),
+                workspace_dir,
+                crate::security::SandboxMode::Strict,
+                true,
+            )
+            .map_err(|e| anyhow::anyhow!("TDD write_file blocked by sandbox: {}", e))?;
+            if let Some(parent) = safe_path.parent() {
+                std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&full_path, content)?;
+            std::fs::write(&safe_path, content)?;
             println!(
                 "  [TDD Action] Wrote {} bytes to {}",
                 content.len(),
-                path_str.cyan()
+                safe_path.display().to_string().cyan()
             );
         }
     }
@@ -225,13 +236,17 @@ fn apply_embedded_tools(response: &str, workspace_dir: &Path) -> Result<()> {
     let patch_re = regex::Regex::new(r"```tool:apply_patch\n([\s\S]*?)```")?;
     for cap in patch_re.captures_iter(response) {
         let body = &cap[1];
-        if let Ok(res) = crate::patch::apply_patch_to_file("", body) {
-            println!(
-                "  [TDD Action] Applied {} patch block(s) to {}",
-                res.blocks_applied,
-                res.path.cyan()
-            );
-        }
+        let res = crate::patch::apply_patch_to_file_with_mode(
+            "",
+            body,
+            Some(workspace_dir),
+            Some(crate::security::SandboxMode::Strict),
+        )?;
+        println!(
+            "  [TDD Action] Applied {} patch block(s) to {}",
+            res.blocks_applied,
+            res.path.cyan()
+        );
     }
 
     Ok(())
@@ -254,5 +269,15 @@ mod tests {
         let banner = format_tdd_banner(&report);
         assert!(banner.contains("COMPLETED"));
         assert!(banner.contains("User login"));
+    }
+
+    #[test]
+    fn test_apply_embedded_tools_blocks_escape_and_missing_content() {
+        let ws = tempfile::tempdir().unwrap();
+        let escape_resp = "```tool:write_file\n/tmp/orbit_tdd_escape_test.txt\nbad\n```";
+        assert!(apply_embedded_tools(escape_resp, ws.path()).is_err());
+
+        let missing_content = "```tool:write_file\nsrc/lib.rs```";
+        assert!(apply_embedded_tools(missing_content, ws.path()).is_err());
     }
 }

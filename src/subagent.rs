@@ -132,9 +132,10 @@ impl SubagentManager {
         dag.validate()?;
 
         // Dynamic cognitive memory priming across all nodes prior to execution
+        // Canonical lock order: working_memory (stm) BEFORE long_term_memory (ltm)
         if ltm.is_some() || stm.is_some() {
-            let ltm_guard = ltm.map(|m| m.lock_safe());
             let stm_guard = stm.map(|m| m.lock_safe());
+            let ltm_guard = ltm.map(|m| m.lock_safe());
             dag.prime_nodes(ltm_guard.as_deref(), stm_guard.as_deref());
         }
 
@@ -317,21 +318,18 @@ impl SubagentManager {
         }
 
         // Autonomous post-DAG memory consolidation
+        // Canonical lock order: working_memory (stm) BEFORE long_term_memory (ltm)
         let mut consolidations = Vec::new();
         if let Some(ltm_mutex) = ltm {
-            if let Ok(mut ltm_guard) = ltm_mutex.lock() {
-                let direct_outcomes = consolidate_dag_nodes(&dag, &mut ltm_guard);
-                consolidations.extend(direct_outcomes);
+            let stm_guard = stm.map(|m| m.lock_safe());
+            let mut ltm_guard = ltm_mutex.lock_safe();
+            let direct_outcomes = consolidate_dag_nodes(&dag, &mut ltm_guard);
+            consolidations.extend(direct_outcomes);
 
-                if let Some(stm_mutex) = stm {
-                    if let Ok(stm_guard) = stm_mutex.lock() {
-                        let stm_outcomes = crate::memory::MemoryConsolidator::consolidate(
-                            &stm_guard,
-                            &mut ltm_guard,
-                        );
-                        consolidations.extend(stm_outcomes);
-                    }
-                }
+            if let Some(ref stm_g) = stm_guard {
+                let stm_outcomes =
+                    crate::memory::MemoryConsolidator::consolidate(stm_g, &mut ltm_guard);
+                consolidations.extend(stm_outcomes);
             }
         }
 

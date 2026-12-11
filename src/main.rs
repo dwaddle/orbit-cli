@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use colored::*;
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
@@ -26,6 +26,7 @@ pub mod editor;
 pub mod export;
 pub mod fetch;
 pub mod fuzzy_picker;
+pub mod genetic_fuzzer;
 pub mod gh_cli;
 pub mod git_context;
 pub mod grep;
@@ -237,7 +238,12 @@ impl AgentState {
 
         let mut config = if config_path.exists() {
             let data = fs::read_to_string(&config_path)?;
-            serde_json::from_str(&data).unwrap_or_default()
+            serde_json::from_str(&data).with_context(|| {
+                format!(
+                    "Failed to parse config file '{}'. Refusing to silently reset security settings.",
+                    config_path.display()
+                )
+            })?
         } else {
             AppConfig::default()
         };
@@ -412,17 +418,48 @@ impl AgentState {
     }
 
     pub fn save_config(&self) -> Result<()> {
+        static CFG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = CFG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let data = serde_json::to_string_pretty(&self.config)?;
-        fs::write(&self.config_path, data)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(metadata) = fs::metadata(&self.config_path) {
-                let mut perms = metadata.permissions();
-                perms.set_mode(0o600);
-                let _ = fs::set_permissions(&self.config_path, perms);
+        let parent = self.config_path.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_path = parent.join(format!(
+            ".config.{}.{}.{}.tmp",
+            std::process::id(),
+            seq,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+
+        struct TmpGuard(Option<PathBuf>);
+        impl Drop for TmpGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = fs::remove_file(p);
+                }
             }
         }
+        let mut tmp_guard = TmpGuard(Some(tmp_path.clone()));
+
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            file.write_all(data.as_bytes())?;
+            file.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&tmp_path, &data)?;
+        }
+        fs::rename(&tmp_path, &self.config_path)?;
+        tmp_guard.0 = None;
         Ok(())
     }
 
@@ -544,6 +581,13 @@ impl AgentState {
             category: architecture | bug_pattern | user_preference | build_quirk\n\
             keywords: <comma-separated triggers>\n\
             insight: <permanent lesson or rule to remember>\n\
+            ```\n\n\
+            ```tool:genetic_fuzz\n\
+            action: evolve | minimize\n\
+            target: <file:function or test target>\n\
+            command: <optional shell test harness receiving ORBIT_FUZZ_INPUT JSON>\n\
+            generations: <optional integer, default 20>\n\
+            population: <optional integer, default 24>\n\
             ```\n\n",
             base
         );
@@ -927,7 +971,9 @@ pub async fn stream_completion_internal(
                         }
                     }
                 }
-                Err(_) => break,
+                Err(e) => {
+                    return Err(anyhow::anyhow!("SSE stream error during completion: {}", e));
+                }
             }
         }
 

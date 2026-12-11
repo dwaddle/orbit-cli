@@ -153,11 +153,11 @@ impl NativeGrep {
         );
 
         for m in matches {
-            let mut line = m.line_text.clone();
-            if line.len() > 180 {
-                line.truncate(180);
-                line.push_str("...");
-            }
+            let line = if m.line_text.len() > 180 {
+                format!("{}...", crate::security::truncate_utf8(&m.line_text, 180))
+            } else {
+                m.line_text.clone()
+            };
             out.push_str(&format!("{}:{}: {}\n", m.path, m.line_number, line));
         }
 

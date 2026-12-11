@@ -104,6 +104,7 @@ pub async fn handle_slash_command(
                 .arg("-c")
                 .arg(shell_cmd)
                 .current_dir(&state.workspace_dir);
+            security::scrub_sensitive_env(&mut cmd_builder);
             if let Ok(path_var) = std::env::var("PATH") {
                 let home = std::env::var("HOME").unwrap_or_default();
                 cmd_builder.env(
@@ -116,8 +117,12 @@ pub async fn handle_slash_command(
             }
             match cmd_builder.output() {
                 Ok(out) => {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let stdout = state
+                        .secret_redactor
+                        .redact(&String::from_utf8_lossy(&out.stdout));
+                    let stderr = state
+                        .secret_redactor
+                        .redact(&String::from_utf8_lossy(&out.stderr));
                     if !stdout.is_empty() {
                         print!("{}", stdout);
                     }
@@ -151,6 +156,9 @@ pub async fn handle_slash_command(
             );
             println!(
                 "  /tdd <spec>            - Autonomous Red -> Green -> Refactor test-driven loop"
+            );
+            println!(
+                "  /evolve <target> [gen] - Coverage-guided GA parameter fuzzer & suite minimizer"
             );
             println!("  /dag [audit|feature]   - Orchestrate concurrent subagent DAG workflows");
             println!("  /review [file|diff]    - Run adversarial code review on diff or file");
@@ -1617,6 +1625,87 @@ pub async fn handle_slash_command(
                     Ok(stats) => println!("\n{}", stats.format_report()),
                     Err(e) => println!("Benchmark error: {}", e),
                 }
+            }
+            Ok(CommandAction::Handled)
+        }
+        "/evolve" => {
+            let parts: Vec<&str> = arg.split_whitespace().collect();
+            if parts.is_empty() {
+                println!("Usage: /evolve <file:function|target> [generations] | /evolve minimize <target>");
+                return Ok(CommandAction::Handled);
+            }
+            let (minimize_only, target, generations) = if parts[0] == "minimize" {
+                let tgt = parts.get(1).copied().unwrap_or("suite");
+                let gens = parts
+                    .get(2)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(10);
+                (true, tgt, gens)
+            } else {
+                let tgt = parts[0];
+                let gens = parts
+                    .get(1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(20);
+                (false, tgt, gens)
+            };
+            if target.contains("..")
+                || target.starts_with('/')
+                || target.starts_with('-')
+                || !target.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/')
+                })
+            {
+                println!(
+                    "{} Invalid target '{}'",
+                    "Security Sandbox Error:".red(),
+                    target
+                );
+                return Ok(CommandAction::Handled);
+            }
+            if let Some((file_part, fn_part)) = target.split_once(':') {
+                if fn_part.starts_with('-') {
+                    println!(
+                        "{} Invalid function filter in '{}'",
+                        "Security Sandbox Error:".red(),
+                        target
+                    );
+                    return Ok(CommandAction::Handled);
+                }
+                if let Err(e) = security::WorkspaceSandbox::sanitize_path_with_mode(
+                    Path::new(file_part),
+                    &state.workspace_dir,
+                    state.config.sandbox_mode,
+                    false,
+                ) {
+                    println!("{} {}", "Security Sandbox Error:".red(), e);
+                    return Ok(CommandAction::Handled);
+                }
+            }
+            let cfg = crate::genetic_fuzzer::GeneticConfig {
+                generations,
+                ..Default::default()
+            };
+            println!(
+                "Running GA fuzzer on '{}' ({} generations)...",
+                target.bold(),
+                generations
+            );
+            let ws_for_fuzz = state.workspace_dir.clone();
+            let target_owned = target.to_string();
+            match tokio::task::spawn_blocking(move || {
+                crate::genetic_fuzzer::run_evolve_session(&ws_for_fuzz, &target_owned, None, cfg)
+            })
+            .await
+            {
+                Ok(Ok(report)) => {
+                    println!("\n{}", report.format_summary());
+                    if minimize_only {
+                        println!("\n{}", report.minimized.export_rust_tests(target));
+                    }
+                }
+                Ok(Err(e)) => println!("Genetic fuzzer error: {}", e),
+                Err(e) => println!("Genetic fuzzer task panicked: {}", e),
             }
             Ok(CommandAction::Handled)
         }

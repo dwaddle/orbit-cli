@@ -116,13 +116,14 @@ pub struct LspClient {
 
 impl LspClient {
     pub fn spawn(program: &str, args: &[String], workspace_dir: &Path) -> Result<Self> {
-        let child = Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .current_dir(workspace_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        crate::security::scrub_sensitive_env(&mut cmd);
+        let child = cmd.spawn()?;
 
         Ok(Self {
             child,

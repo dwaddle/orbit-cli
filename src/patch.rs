@@ -129,38 +129,65 @@ pub fn apply_patch_blocks_to_content(original: &str, blocks: &[PatchBlock]) -> R
             continue;
         }
 
-        // 2. Trailing whitespace normalized match
-        let normalized_search = normalize_trailing_spaces(&block.search);
-        let normalized_content = normalize_trailing_spaces(&content);
+        // 2. Trailing whitespace normalized match strictly at line boundaries
+        let line_ending = if content.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let had_trailing_newline = content.ends_with('\n');
+        let content_body = content
+            .strip_suffix("\r\n")
+            .or_else(|| content.strip_suffix('\n'))
+            .unwrap_or(&content);
+        let orig_lines: Vec<&str> = content_body
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .collect();
+        let search_lines: Vec<&str> = block
+            .search
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l).trim_end())
+            .collect();
+        let norm_orig_lines: Vec<&str> = orig_lines.iter().map(|l| l.trim_end()).collect();
 
-        if let Some(pos) = normalized_content.find(&normalized_search) {
-            let next_pos =
-                normalized_content[pos + normalized_search.len()..].find(&normalized_search);
-            if next_pos.is_some() {
+        if !search_lines.is_empty() && search_lines.len() <= norm_orig_lines.len() {
+            let matches: Vec<usize> = norm_orig_lines
+                .windows(search_lines.len())
+                .enumerate()
+                .filter_map(|(i, win)| {
+                    if win == search_lines.as_slice() {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            if matches.len() > 1 {
                 return Err(anyhow!(
                     "SEARCH block #{} matches multiple locations in the file (fuzzy match). Provide more surrounding context lines to disambiguate.",
                     idx + 1
                 ));
             }
 
-            // Map back to original line indices
-            let before_lines: Vec<&str> = normalized_content[..pos].lines().collect();
-            let search_lines: Vec<&str> = normalized_search.lines().collect();
-
-            let orig_lines: Vec<&str> = content.lines().collect();
-            let start_line = before_lines.len();
-            let end_line = start_line + search_lines.len();
-
-            if end_line <= orig_lines.len() {
-                let mut new_lines = Vec::new();
-                new_lines.extend_from_slice(&orig_lines[..start_line]);
-                if !block.replace.is_empty() {
-                    new_lines.push(&block.replace);
+            if let Some(&start_line) = matches.first() {
+                let end_line = start_line + search_lines.len();
+                let mut rebuilt = Vec::with_capacity(orig_lines.len());
+                for l in &orig_lines[..start_line] {
+                    rebuilt.push((*l).to_string());
                 }
-                new_lines.extend_from_slice(&orig_lines[end_line..]);
-                content = new_lines.join("\n");
-                if original.ends_with('\n') && !content.ends_with('\n') {
-                    content.push('\n');
+                if !block.replace.is_empty() {
+                    for l in block.replace.split('\n') {
+                        rebuilt.push(l.strip_suffix('\r').unwrap_or(l).to_string());
+                    }
+                }
+                for l in &orig_lines[end_line..] {
+                    rebuilt.push((*l).to_string());
+                }
+                content = rebuilt.join(line_ending);
+                if had_trailing_newline && !rebuilt.is_empty() {
+                    content.push_str(line_ending);
                 }
                 continue;
             }
@@ -174,14 +201,6 @@ pub fn apply_patch_blocks_to_content(original: &str, blocks: &[PatchBlock]) -> R
     }
 
     Ok(content)
-}
-
-fn normalize_trailing_spaces(input: &str) -> String {
-    input
-        .lines()
-        .map(|l| l.trim_end())
-        .collect::<Vec<&str>>()
-        .join("\n")
 }
 
 /// Applies a surgical patch to a file on disk.
@@ -324,5 +343,32 @@ let x = 42;
         let res = apply_patch_blocks_to_content(original, &blocks);
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string().contains("could not be found"));
+    }
+
+    #[test]
+    fn test_fuzzy_match_rejects_midline_corruption() {
+        let original = "let a = 1;  \nlet b = 2;\nlet c = 3;\n";
+        let blocks = vec![PatchBlock {
+            search: "a = 1;\nlet b = 2;".to_string(),
+            replace: "REPLACED".to_string(),
+        }];
+
+        let res = apply_patch_blocks_to_content(original, &blocks);
+        assert!(
+            res.is_err(),
+            "Mid-line fuzzy match must be rejected instead of corrupting adjacent lines"
+        );
+    }
+
+    #[test]
+    fn test_fuzzy_match_preserves_crlf_line_endings() {
+        let original = "let a = 1;  \r\nlet b = 2;\r\nlet c = 3;\r\n";
+        let blocks = vec![PatchBlock {
+            search: "let a = 1;\nlet b = 2;".to_string(),
+            replace: "let a = 10;\nlet b = 20;".to_string(),
+        }];
+
+        let patched = apply_patch_blocks_to_content(original, &blocks).unwrap();
+        assert_eq!(patched, "let a = 10;\r\nlet b = 20;\r\nlet c = 3;\r\n");
     }
 }

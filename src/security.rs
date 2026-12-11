@@ -108,7 +108,7 @@ impl Default for ToolPermissions {
         policies.insert("lsp_query".to_string(), ToolPolicy::Auto);
         policies.insert("store_insight".to_string(), ToolPolicy::Auto);
         policies.insert("adversarial_review".to_string(), ToolPolicy::Auto);
-        policies.insert("tdd_cycle".to_string(), ToolPolicy::Auto);
+        policies.insert("tdd_cycle".to_string(), ToolPolicy::Ask);
         policies.insert("apply_patch".to_string(), ToolPolicy::Ask);
         policies.insert("worktree_sandbox".to_string(), ToolPolicy::Ask);
         policies.insert("run_dag".to_string(), ToolPolicy::Ask);
@@ -179,6 +179,23 @@ impl WorkspaceSandbox {
         mode: SandboxMode,
         is_write: bool,
     ) -> Result<PathBuf, String> {
+        Self::sanitize_path_with_mode_depth(target, workspace_root, mode, is_write, 0)
+    }
+
+    fn sanitize_path_with_mode_depth(
+        target: &Path,
+        workspace_root: &Path,
+        mode: SandboxMode,
+        is_write: bool,
+        depth: u8,
+    ) -> Result<PathBuf, String> {
+        if depth > 8 {
+            return Err(format!(
+                "Access denied: symlink depth limit exceeded for '{}'",
+                target.display()
+            ));
+        }
+
         // Mode: Off -> completely unrestricted filesystem access
         if mode == SandboxMode::Off {
             let root = workspace_root
@@ -231,8 +248,63 @@ impl WorkspaceSandbox {
             ws_root.join(target)
         };
 
-        if resolved.exists() {
-            let canonical = resolved.canonicalize().map_err(|e| e.to_string())?;
+        // Walk forward component-by-component so trailing '/' or '/.' cannot bypass
+        // symlink_metadata() via POSIX lstat dereferencing, and catch both existing and
+        // dangling symlinks at any prefix.
+        let comps: Vec<std::path::Component<'_>> = resolved.components().collect();
+        let mut current = PathBuf::new();
+        for (idx, comp) in comps.iter().enumerate() {
+            match comp {
+                std::path::Component::Prefix(p) => current.push(p.as_os_str()),
+                std::path::Component::RootDir => current.push(std::path::MAIN_SEPARATOR_STR),
+                std::path::Component::CurDir => continue,
+                std::path::Component::ParentDir => {
+                    if !current.pop() {
+                        return Err(format!(
+                            "Access denied: path '{}' escapes {} '{}'",
+                            target.display(),
+                            boundary_name,
+                            boundary_root.display()
+                        ));
+                    }
+                }
+                std::path::Component::Normal(name) => {
+                    current.push(name);
+                    if let Ok(meta) = std::fs::symlink_metadata(&current) {
+                        if meta.file_type().is_symlink() {
+                            let link_target = std::fs::read_link(&current).map_err(|e| {
+                                format!(
+                                    "Access denied: cannot read symlink '{}': {}",
+                                    current.display(),
+                                    e
+                                )
+                            })?;
+                            let mut next_target = if link_target.is_absolute() {
+                                link_target
+                            } else {
+                                current.parent().unwrap_or(&root).join(link_target)
+                            };
+                            for rem in &comps[idx + 1..] {
+                                match rem {
+                                    std::path::Component::CurDir => {}
+                                    other => next_target.push(other.as_os_str()),
+                                }
+                            }
+                            return Self::sanitize_path_with_mode_depth(
+                                &next_target,
+                                workspace_root,
+                                mode,
+                                is_write,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if current.exists() {
+            let canonical = current.canonicalize().map_err(|e| e.to_string())?;
             if canonical.starts_with(&root) {
                 return Ok(canonical);
             } else {
@@ -245,45 +317,8 @@ impl WorkspaceSandbox {
             }
         }
 
-        // For non-existent files: find the highest existing ancestor, canonicalize it,
-        // and verify it is strictly within the workspace root.
-        let mut uncreated_components = Vec::new();
-        let mut curr: &Path = &resolved;
-        while !curr.exists() {
-            if let Some(name) = curr.file_name() {
-                uncreated_components.push(name);
-            }
-            match curr.parent() {
-                Some(p) if p != curr => curr = p,
-                _ => break,
-            }
-        }
-
-        let canonical_base = if curr.exists() {
-            curr.canonicalize().map_err(|e| e.to_string())?
-        } else {
-            return Err(format!(
-                "Access denied: cannot resolve base path for '{}'",
-                target.display()
-            ));
-        };
-
-        if !canonical_base.starts_with(&root) {
-            return Err(format!(
-                "Access denied: path '{}' escapes {} '{}'",
-                target.display(),
-                boundary_name,
-                boundary_root.display()
-            ));
-        }
-
-        let mut final_path = canonical_base;
-        for component in uncreated_components.into_iter().rev() {
-            final_path.push(component);
-        }
-
-        if final_path.starts_with(&root) {
-            Ok(final_path)
+        if current.starts_with(&root) {
+            Ok(current)
         } else {
             Err(format!(
                 "Access denied: path '{}' escapes {} '{}'",
@@ -395,6 +430,37 @@ impl<T> SafeLock<T> for std::sync::Mutex<T> {
     }
 }
 
+/// Safely truncates a UTF-8 string to at most `max_bytes` bytes without panicking
+/// on multi-byte character boundaries.
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Sensitive environment variables scrubbed from spawned child processes (shell/MCP/LSP).
+pub const SENSITIVE_ENV_VARS: &[&str] = &[
+    "OPENROUTER_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+];
+
+pub fn scrub_sensitive_env(cmd: &mut std::process::Command) {
+    for var in SENSITIVE_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
 pub struct SecretRedactor {
     patterns: Vec<Regex>,
 }
@@ -403,7 +469,8 @@ impl Default for SecretRedactor {
     fn default() -> Self {
         let patterns = vec![
             Regex::new(r"(?i)(Bearer\s+)[a-zA-Z0-9_\-\.]{20,}").unwrap(),
-            Regex::new(r"sk-[a-zA-Z0-9]{20,}").unwrap(),
+            Regex::new(r"(^|[^a-zA-Z0-9])sk-or-v1-[a-zA-Z0-9]{20,}").unwrap(),
+            Regex::new(r"(^|[^a-zA-Z0-9])sk-[a-zA-Z0-9_\-]{20,}").unwrap(),
             Regex::new(r"ghp_[a-zA-Z0-9]{20,}").unwrap(),
             Regex::new(r"gho_[a-zA-Z0-9]{20,}").unwrap(),
             Regex::new(r"github_pat_[a-zA-Z0-9_]{22,}").unwrap(),
@@ -642,5 +709,75 @@ mod tests {
             true
         )
         .is_ok());
+    }
+
+    #[test]
+    fn test_secret_redactor_masks_openrouter_and_hyphenated_sk_keys() {
+        let redactor = SecretRedactor::default();
+        let input = "OPENROUTER_API_KEY=sk-or-v1-0123456789abcdef0123456789abcdef0123456789abcdef";
+        let redacted = redactor.redact(input);
+        assert!(
+            !redacted.contains("0123456789abcdef"),
+            "OpenRouter key leaked: {}",
+            redacted
+        );
+        assert!(redacted.contains("[REDACTED_SECRET]"));
+
+        let standalone = "Key is sk-or-v1-abcdef0123456789abcdef0123456789 done";
+        let redacted_standalone = redactor.redact(standalone);
+        assert!(!redacted_standalone.contains("abcdef0123456789"));
+        assert!(redacted_standalone.contains("[REDACTED_SECRET]"));
+
+        // Benign kebab-case identifiers containing "sk-" must NOT be redacted
+        let benign = "See task-notification-manager and disk-cleanup-verification";
+        assert_eq!(redactor.redact(benign), benign);
+    }
+
+    #[test]
+    fn test_truncate_utf8_never_panics_on_multibyte_boundaries() {
+        let s = format!("{}⚠️ error", "a".repeat(99));
+        let t = truncate_utf8(&s, 100);
+        assert_eq!(t, "a".repeat(99));
+        assert!(t.len() <= 100);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_dangling_symlink_write_escape_rejected() {
+        let ws_dir = tempdir().unwrap();
+        let outside_dir = tempdir().unwrap();
+        let outside_target = outside_dir.path().join("escaped.txt");
+        let link_path = ws_dir.path().join("dangling_link");
+        std::os::unix::fs::symlink(&outside_target, &link_path).unwrap();
+
+        let res = WorkspaceSandbox::sanitize_path_with_mode(
+            Path::new("dangling_link"),
+            ws_dir.path(),
+            SandboxMode::Strict,
+            true,
+        );
+        assert!(res.is_err(), "Dangling symlink escape should be blocked");
+
+        // Trailing slash and '/.' must also be blocked (POSIX lstat bypass prevention)
+        assert!(
+            WorkspaceSandbox::sanitize_path_with_mode(
+                Path::new("dangling_link/"),
+                ws_dir.path(),
+                SandboxMode::Strict,
+                true,
+            )
+            .is_err(),
+            "Trailing-slash dangling symlink escape must be blocked"
+        );
+        assert!(
+            WorkspaceSandbox::sanitize_path_with_mode(
+                Path::new("dangling_link/."),
+                ws_dir.path(),
+                SandboxMode::Strict,
+                true,
+            )
+            .is_err(),
+            "Trailing '/.' dangling symlink escape must be blocked"
+        );
     }
 }
