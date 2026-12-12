@@ -651,44 +651,26 @@ pub async fn run_subagent_task_with_memory(
     ];
     let candidates = crate::routing::get_failover_candidates(target_model, &default_fallbacks);
 
-    let sys_prompt = if let Some(mem) = memory_context {
-        if !mem.trim().is_empty() {
-            format!(
-                "You are a subagent with role '{}'. Execute the requested task thoroughly, direct, and concisely.\n\n{}",
-                role,
-                mem.trim()
-            )
-        } else {
-            format!(
-                "You are a subagent with role '{}'. Execute the requested task thoroughly, direct, and concisely.",
-                role
-            )
-        }
-    } else {
-        format!(
-            "You are a subagent with role '{}'. Execute the requested task thoroughly, direct, and concisely.",
-            role
-        )
+    let static_sys_prompt = format!(
+        "You are a subagent with role '{}'. Execute the requested task thoroughly, direct, and concisely.",
+        role
+    );
+    let user_msg = crate::Message {
+        role: "user".to_string(),
+        content: prompt.to_string(),
     };
 
     for (idx, candidate) in candidates.iter().enumerate() {
+        let use_cache = crate::routing::supports_anthropic_cache_control(candidate);
+        let req_messages = crate::routing::build_cached_messages_with_context(
+            &static_sys_prompt,
+            memory_context,
+            std::slice::from_ref(&user_msg),
+            use_cache,
+        );
         let payload = serde_json::json!({
             "model": candidate,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": &sys_prompt,
-                            "cache_control": {
-                                "type": "ephemeral"
-                            }
-                        }
-                    ]
-                },
-                {"role": "user", "content": prompt}
-            ],
+            "messages": req_messages,
             "temperature": 0.2
         });
 

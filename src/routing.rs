@@ -16,9 +16,43 @@ impl ModelTier {
     }
 }
 
+/// Returns true if `needle` appears in `haystack` bounded by non-word Unicode characters
+/// (preventing substring false positives like "prefix" -> "fix" or "caféfix" -> "fix").
+fn contains_word_or_phrase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let left_ok = haystack[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+        while start < haystack.len() && !haystack.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
 /// Classifies a user prompt into Fast-Tier or Heavy-Tier based on task intent and complexity.
 pub fn classify_prompt_tier(prompt: &str) -> ModelTier {
-    let lower = prompt.trim().to_lowercase();
+    let trimmed = prompt.trim();
+    // Consistent character-count cutoff (> 600 chars -> Heavy) checked in O(1) before allocation.
+    if trimmed.chars().nth(600).is_some() {
+        return ModelTier::Heavy;
+    }
+    let lower = trimmed.to_lowercase();
 
     // Fast-tier trigger patterns: exploration, search, status, documentation queries
     let fast_keywords = [
@@ -48,28 +82,66 @@ pub fn classify_prompt_tier(prompt: &str) -> ModelTier {
 
     // Heavy-tier trigger patterns: active coding, architectural changes, refactoring, fixing
     let heavy_keywords = [
+        "implement",
+        "implements",
+        "implemented",
+        "implementing",
         "implementeer",
+        "implementeert",
+        "implementeren",
         "schrijf",
+        "schrijft",
+        "schrijven",
         "refactor",
+        "refactors",
+        "refactoring",
+        "refactored",
         "fix",
+        "fixes",
+        "fixing",
+        "fixed",
         "los op",
         "bouw",
+        "bouwt",
         "herschrijf",
+        "herschrijft",
+        "herschrijven",
         "patch",
+        "patches",
+        "patching",
+        "patched",
         "modify",
+        "modifies",
+        "modifying",
+        "modified",
         "create file",
+        "create files",
         "write",
+        "writes",
+        "writing",
         "code",
+        "coding",
         "test toevoegen",
         "add test",
+        "add tests",
         "compile",
+        "compiles",
+        "compiling",
+        "compiled",
         "debug",
+        "debugs",
+        "debugging",
+        "debugged",
     ];
 
-    let has_heavy = heavy_keywords.iter().any(|k| lower.contains(k));
-    let has_fast = fast_keywords.iter().any(|k| lower.contains(k));
+    let has_heavy = heavy_keywords
+        .iter()
+        .any(|k| contains_word_or_phrase(&lower, k));
+    let has_fast = fast_keywords
+        .iter()
+        .any(|k| contains_word_or_phrase(&lower, k));
 
-    if has_heavy || lower.len() > 600 {
+    if has_heavy {
         ModelTier::Heavy
     } else if has_fast {
         ModelTier::Fast
@@ -79,32 +151,64 @@ pub fn classify_prompt_tier(prompt: &str) -> ModelTier {
     }
 }
 
-/// Constructs OpenRouter messages array with Anthropic/DeepSeek prompt caching control headers.
+/// Returns true if the target OpenRouter model supports Anthropic-style `cache_control` blocks.
+pub fn supports_anthropic_cache_control(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    lower.starts_with("anthropic/") || lower.contains("claude")
+}
+
+/// Constructs OpenRouter messages array with optional Anthropic prompt caching headers.
 pub fn build_cached_messages(
     system_prompt: &str,
     history: &[Message],
     enable_cache: bool,
 ) -> Vec<Value> {
+    build_cached_messages_with_context(system_prompt, None, history, enable_cache)
+}
+
+/// Constructs OpenRouter messages array keeping the static `system_prompt` in the cached
+/// prefix while placing per-turn `dynamic_context` (working memory / insights) in a separate
+/// uncached system message so prompt caches remain valid across turns.
+pub fn build_cached_messages_with_context(
+    static_system_prompt: &str,
+    dynamic_context: Option<&str>,
+    history: &[Message],
+    enable_cache: bool,
+) -> Vec<Value> {
     let mut req_messages = Vec::new();
 
+    let dyn_trimmed = dynamic_context.map(str::trim).filter(|s| !s.is_empty());
+
     if enable_cache {
-        // Inject ephemeral cache_control for static system prompt, tools schema, and project rules
+        // Inject ephemeral cache_control ONLY for the static system prompt prefix
         req_messages.push(serde_json::json!({
             "role": "system",
             "content": [
                 {
                     "type": "text",
-                    "text": system_prompt,
+                    "text": static_system_prompt,
                     "cache_control": {
                         "type": "ephemeral"
                     }
                 }
             ]
         }));
+        if let Some(dyn_ctx) = dyn_trimmed {
+            req_messages.push(serde_json::json!({
+                "role": "system",
+                "content": dyn_ctx
+            }));
+        }
+    } else if let Some(dyn_ctx) = dyn_trimmed {
+        // Non-Anthropic / uncached path: keep a single leading system message
+        req_messages.push(serde_json::json!({
+            "role": "system",
+            "content": format!("{}\n\n{}", static_system_prompt, dyn_ctx)
+        }));
     } else {
         req_messages.push(serde_json::json!({
             "role": "system",
-            "content": system_prompt
+            "content": static_system_prompt
         }));
     }
 
@@ -247,5 +351,92 @@ mod tests {
         assert!(!is_retryable_status(400));
         assert!(!is_retryable_status(401));
         assert!(!is_retryable_status(404));
+    }
+
+    #[test]
+    fn test_classify_prompt_tier_word_boundaries_prevent_false_heavy() {
+        // Substrings "fix", "patch", "code" inside benign words (incl. Unicode) must NOT trigger Heavy-Tier
+        assert_eq!(
+            classify_prompt_tier("explain prefix handling in router"),
+            ModelTier::Fast
+        );
+        assert_eq!(classify_prompt_tier("show dispatch table"), ModelTier::Fast);
+        assert_eq!(
+            classify_prompt_tier("what does decode do here?"),
+            ModelTier::Fast
+        );
+        assert_eq!(
+            classify_prompt_tier("explain caféfix identifier"),
+            ModelTier::Fast
+        );
+        // Real word-bounded heavy intents & inflections still route to Heavy-Tier
+        assert_eq!(classify_prompt_tier("fix the prefix bug"), ModelTier::Heavy);
+        assert_eq!(classify_prompt_tier("patch the parser"), ModelTier::Heavy);
+        assert_eq!(
+            classify_prompt_tier("debugging the login flow"),
+            ModelTier::Heavy
+        );
+        assert_eq!(
+            classify_prompt_tier("refactoring state module"),
+            ModelTier::Heavy
+        );
+        assert_eq!(
+            classify_prompt_tier("this PR fixes the race"),
+            ModelTier::Heavy
+        );
+        assert_eq!(
+            classify_prompt_tier("add tests for the routing classifier"),
+            ModelTier::Heavy
+        );
+        assert_eq!(
+            classify_prompt_tier("implement feature flag support"),
+            ModelTier::Heavy
+        );
+        assert_eq!(
+            classify_prompt_tier("writes config safely and compiles cleanly"),
+            ModelTier::Heavy
+        );
+    }
+
+    #[test]
+    fn test_provider_specific_cache_control_and_dynamic_context_separation() {
+        assert!(supports_anthropic_cache_control(
+            "anthropic/claude-sonnet-4.5"
+        ));
+        assert!(!supports_anthropic_cache_control("openai/gpt-4o"));
+        assert!(!supports_anthropic_cache_control("deepseek/deepseek-r1"));
+        assert!(!supports_anthropic_cache_control("google/gemini-2.5-pro"));
+
+        let history = vec![Message {
+            role: "user".to_string(),
+            content: "hello".to_string(),
+        }];
+        let cached = build_cached_messages_with_context(
+            "static rules",
+            Some("dynamic scratchpad"),
+            &history,
+            true,
+        );
+        assert_eq!(cached.len(), 3);
+        assert_eq!(cached[0]["content"][0]["text"], "static rules");
+        assert_eq!(
+            cached[0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert_eq!(cached[1]["role"], "system");
+        assert_eq!(cached[1]["content"], "dynamic scratchpad");
+
+        // Non-Anthropic path: single leading system message, no cache_control blocks
+        let uncached = build_cached_messages_with_context(
+            "static rules",
+            Some("dynamic scratchpad"),
+            &history,
+            false,
+        );
+        assert_eq!(uncached.len(), 2);
+        assert_eq!(uncached[0]["role"], "system");
+        assert_eq!(uncached[0]["content"], "static rules\n\ndynamic scratchpad");
+        assert!(uncached[0].get("cache_control").is_none());
+        assert_eq!(uncached[1]["role"], "user");
     }
 }

@@ -312,6 +312,10 @@ async fn execute_tool_internal(
                     if state.config.compile_guard_enabled {
                         let comp = state.compile_guard.check_for_path(&safe_path);
                         if comp.command != "none" {
+                            state
+                                .batch_verify_outcome
+                                .lock_safe()
+                                .record_result(&comp.scope_key, comp.success);
                             if !quiet {
                                 println!("{}", compile_guard::format_compile_banner(&comp));
                             }
@@ -443,6 +447,10 @@ async fn execute_tool_internal(
                             .compile_guard
                             .check_for_path(Path::new(&patch_res.path));
                         if comp.command != "none" {
+                            state
+                                .batch_verify_outcome
+                                .lock_safe()
+                                .record_result(&comp.scope_key, comp.success);
                             if !quiet {
                                 println!("{}", compile_guard::format_compile_banner(&comp));
                             }

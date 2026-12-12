@@ -197,6 +197,8 @@ async fn execute_repl_turn(input: &str, state: &mut AgentState, tool_re: &Regex)
 
     let turn_start_time = std::time::Instant::now();
     let mut tool_turn_count = 0;
+    let mut verify_tracker = crate::compile_guard::VerifyTracker::default();
+    let mut state = crate::TurnStateGuard::enter(state, input);
 
     loop {
         tool_turn_count += 1;
@@ -219,14 +221,8 @@ async fn execute_repl_turn(input: &str, state: &mut AgentState, tool_re: &Regex)
             }
             break;
         }
-        // Check and auto-prune context at 80% threshold
-        let active_limit = state
-            .available_models
-            .iter()
-            .find(|m| m.id == state.config.active_model)
-            .and_then(|m| m.context_length)
-            .map(|c| c as usize)
-            .unwrap_or(context::DEFAULT_CONTEXT_LIMIT);
+        // Check and auto-prune context at 80% threshold using the resolved turn model
+        let active_limit = state.active_context_limit();
 
         let sys_prompt = state.system_prompt();
         let prune_res = context::auto_prune_context(
@@ -249,7 +245,7 @@ async fn execute_repl_turn(input: &str, state: &mut AgentState, tool_re: &Regex)
             );
         }
 
-        match stream_completion(state).await {
+        match stream_completion(&state).await {
             Ok(response_text) => {
                 state.history.push(Message {
                     role: "assistant".to_string(),
@@ -277,18 +273,20 @@ async fn execute_repl_turn(input: &str, state: &mut AgentState, tool_re: &Regex)
                             tool_summary
                         ));
 
-                        let results =
+                        state.reset_batch_verify_outcome();
+                        let results = {
+                            let state_ref: &AgentState = &state;
                             dispatch::ToolDispatch::execute_batch(parsed_tools, |name, body| {
-                                let state_ref = &state;
                                 async move { execute_tool(&name, &body, state_ref).await }
                             })
-                            .await;
+                            .await
+                        };
 
                         tool_spinner.stop_and_clear();
 
                         let mut combined_output = String::new();
-                        for (tool_name, tool_result) in results {
-                            let redacted_result = state.secret_redactor.redact(&tool_result);
+                        for (tool_name, tool_result) in &results {
+                            let redacted_result = state.secret_redactor.redact(tool_result);
                             match state.config.verbosity {
                                 highlight::VerbosityLevel::Quiet => {
                                     let first_line =
@@ -313,6 +311,26 @@ async fn execute_repl_turn(input: &str, state: &mut AgentState, tool_re: &Regex)
                                 tool_name, redacted_result
                             ));
                         }
+
+                        // Bounded verify-retry loop with automatic System-2 escalation on repeated failure
+                        match state.apply_verify_decision(&mut verify_tracker, &mut combined_output)
+                        {
+                            crate::VerifyStepOutcome::Halt { stop_message } => {
+                                println!("{}", stop_message.yellow().bold());
+                                break;
+                            }
+                            crate::VerifyStepOutcome::Continue { escalated } => {
+                                if escalated {
+                                    println!(
+                                        "{}",
+                                        "⚡ Escalating to System-2 (Heavy-Tier) after repeated verifier failure..."
+                                            .yellow()
+                                            .bold()
+                                    );
+                                }
+                            }
+                        }
+
                         if !combined_output.is_empty() {
                             state.history.push(Message {
                                 role: "user".to_string(),

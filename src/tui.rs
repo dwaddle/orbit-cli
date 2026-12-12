@@ -779,6 +779,7 @@ async fn submit_input(
         }
     }
 
+    let prompt_for_guard = input.clone();
     state.history.push(crate::Message {
         role: "user".to_string(),
         content: input,
@@ -787,16 +788,15 @@ async fn submit_input(
     let tool_re = regex::Regex::new(crate::TOOL_REGEX_PATTERN)?;
     let start_time = std::time::Instant::now();
     let spinner_frames = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let mut verify_tracker = crate::compile_guard::VerifyTracker::default();
+    let mut state = crate::TurnStateGuard::enter(state, &prompt_for_guard);
     app.is_generating = true;
 
-    for _step in 0..8 {
-        let active_limit = state
-            .available_models
-            .iter()
-            .find(|m| m.id == state.config.active_model)
-            .and_then(|m| m.context_length)
-            .map(|c| c as usize)
-            .unwrap_or(crate::context::DEFAULT_CONTEXT_LIMIT);
+    const MAX_TUI_STEPS: usize = 8;
+    let mut completed_turn = false;
+    for _step in 0..MAX_TUI_STEPS {
+        let (turn_model, _) = state.resolve_turn_model();
+        let active_limit = state.active_context_limit();
 
         let sys_prompt = state.system_prompt();
         crate::context::auto_prune_context(
@@ -813,13 +813,13 @@ async fn submit_input(
         let elapsed = start_time.elapsed().as_secs_f32();
         app.status_message = format!(
             "{} Connecting to {} ({:.1}s)...",
-            s_char, state.config.active_model, elapsed
+            s_char, turn_model, elapsed
         );
-        terminal.draw(|frame| render_ui(frame, app, state))?;
+        terminal.draw(|frame| render_ui(frame, app, &state))?;
 
         let full_result = {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-            let stream_fut = crate::stream_completion_channel(state, tx);
+            let stream_fut = crate::stream_completion_channel(&state, tx);
             tokio::pin!(stream_fut);
 
             let mut res: Option<Result<String>> = None;
@@ -839,10 +839,10 @@ async fn submit_input(
                         }
                         let s_char = spinner_frames[app.spinner_frame % spinner_frames.len()];
                         let elapsed = start_time.elapsed().as_secs_f32();
-                        app.status_message = format!("{} Streaming from {} ({:.1}s)...", s_char, state.config.active_model, elapsed);
+                        app.status_message = format!("{} Streaming from {} ({:.1}s)...", s_char, turn_model, elapsed);
                         if now.duration_since(last_draw) >= std::time::Duration::from_millis(33) {
                             last_draw = now;
-                            terminal.draw(|frame| render_ui(frame, app, state))?;
+                            terminal.draw(|frame| render_ui(frame, app, &state))?;
                         }
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_millis(30)) => {
@@ -853,13 +853,13 @@ async fn submit_input(
                             let s_char = spinner_frames[app.spinner_frame % spinner_frames.len()];
                             let elapsed = start_time.elapsed().as_secs_f32();
                             if app.streaming_reply.is_empty() {
-                                app.status_message = format!("{} Thinking... Waiting for {} ({:.1}s)", s_char, state.config.active_model, elapsed);
+                                app.status_message = format!("{} Thinking... Waiting for {} ({:.1}s)", s_char, turn_model, elapsed);
                             } else {
-                                app.status_message = format!("{} Streaming from {} ({:.1}s)...", s_char, state.config.active_model, elapsed);
+                                app.status_message = format!("{} Streaming from {} ({:.1}s)...", s_char, turn_model, elapsed);
                             }
                             if now.duration_since(last_draw) >= std::time::Duration::from_millis(33) {
                                 last_draw = now;
-                                terminal.draw(|frame| render_ui(frame, app, state))?;
+                                terminal.draw(|frame| render_ui(frame, app, &state))?;
                             }
                         }
 
@@ -885,7 +885,7 @@ async fn submit_input(
                     content: full_reply.clone(),
                 });
                 app.streaming_reply.clear();
-                terminal.draw(|frame| render_ui(frame, app, state))?;
+                terminal.draw(|frame| render_ui(frame, app, &state))?;
 
                 if state.config.tools_enabled {
                     let mut parsed_tools = Vec::new();
@@ -907,10 +907,11 @@ async fn submit_input(
                             parsed_tools.len(),
                             tool_names.join(", ")
                         );
-                        terminal.draw(|frame| render_ui(frame, app, state))?;
+                        terminal.draw(|frame| render_ui(frame, app, &state))?;
 
+                        state.reset_batch_verify_outcome();
                         let results = {
-                            let state_ref: &crate::AgentState = &*state;
+                            let state_ref: &crate::AgentState = &state;
                             crate::dispatch::ToolDispatch::execute_batch(
                                 parsed_tools,
                                 move |name, body| async move {
@@ -920,17 +921,38 @@ async fn submit_input(
                             .await
                         };
 
+                        let mut combined_output = String::new();
                         for (tool_name, tool_result) in results {
                             let redacted_result = state.secret_redactor.redact(&tool_result);
+                            combined_output.push_str(&format!(
+                                "[TOOL OUTPUT ({})]:\n{}\n\n",
+                                tool_name, redacted_result
+                            ));
+                        }
+
+                        match state.apply_verify_decision(&mut verify_tracker, &mut combined_output)
+                        {
+                            crate::VerifyStepOutcome::Halt { stop_message } => {
+                                completed_turn = true;
+                                app.is_generating = false;
+                                app.status_message = stop_message;
+                                terminal.draw(|frame| render_ui(frame, app, &state))?;
+                                break;
+                            }
+                            crate::VerifyStepOutcome::Continue { escalated } => {
+                                if escalated {
+                                    app.status_message = "⚡ Escalating to System-2 (Heavy-Tier) after repeated verifier failure...".to_string();
+                                }
+                            }
+                        }
+
+                        if !combined_output.is_empty() {
                             state.history.push(crate::Message {
                                 role: "user".to_string(),
-                                content: format!(
-                                    "[TOOL OUTPUT ({})]:\n{}",
-                                    tool_name, redacted_result
-                                ),
+                                content: combined_output.trim_end().to_string(),
                             });
                         }
-                        terminal.draw(|frame| render_ui(frame, app, state))?;
+                        terminal.draw(|frame| render_ui(frame, app, &state))?;
                         continue;
                     }
                 }
@@ -948,33 +970,47 @@ async fn submit_input(
                     !state.working_memory.lock_safe().observed_events.is_empty();
 
                 if consolidation_needed {
-                    let mut stm = state.working_memory.lock_safe();
-                    let mut ltm = state.long_term_memory.lock_safe();
-                    let outcomes = crate::memory::MemoryConsolidator::consolidate(&stm, &mut ltm);
-                    if !outcomes.is_empty() {
-                        if ltm.save(&state.workspace_dir).is_ok() {
-                            let _ = stm.drain_events();
-                            for o in outcomes {
-                                state.history.push(crate::Message {
-                                    role: "system".to_string(),
-                                    content: format!(
-                                        "💡 [Auto-Consolidated LTM #{}] [{}]: {}",
-                                        o.insight_id,
-                                        o.category.as_str(),
-                                        o.insight_text
-                                    ),
-                                });
+                    let consolidated_msgs: Vec<String> = {
+                        let mut stm = state.working_memory.lock_safe();
+                        let mut ltm = state.long_term_memory.lock_safe();
+                        let outcomes =
+                            crate::memory::MemoryConsolidator::consolidate(&stm, &mut ltm);
+                        if !outcomes.is_empty() {
+                            if ltm.save(&state.workspace_dir).is_ok() {
+                                let _ = stm.drain_events();
+                                outcomes
+                                    .into_iter()
+                                    .map(|o| {
+                                        format!(
+                                            "💡 [Auto-Consolidated LTM #{}] [{}]: {}",
+                                            o.insight_id,
+                                            o.category.as_str(),
+                                            o.insight_text
+                                        )
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
                             }
+                        } else {
+                            let _ = stm.drain_events();
+                            Vec::new()
                         }
-                    } else {
-                        let _ = stm.drain_events();
+                    };
+                    for content in consolidated_msgs {
+                        state.history.push(crate::Message {
+                            role: "system".to_string(),
+                            content,
+                        });
                     }
                 }
 
-                terminal.draw(|frame| render_ui(frame, app, state))?;
+                completed_turn = true;
+                terminal.draw(|frame| render_ui(frame, app, &state))?;
                 break;
             }
             Some(Err(e)) => {
+                completed_turn = true;
                 app.is_generating = false;
                 app.status_message = format!("❌ Error: {}", e);
                 if !app.streaming_reply.is_empty() {
@@ -986,6 +1022,7 @@ async fn submit_input(
                 break;
             }
             None => {
+                completed_turn = true;
                 app.is_generating = false;
                 if !app.streaming_reply.is_empty() {
                     state.history.push(crate::Message {
@@ -997,8 +1034,26 @@ async fn submit_input(
             }
         }
     }
+    if !completed_turn {
+        let ceiling_msg = format!(
+            "🛑 Reached maximum autonomous tool turn ceiling ({} steps). Pausing turn for user input.",
+            MAX_TUI_STEPS
+        );
+        if state
+            .history
+            .last()
+            .map(|m| m.role == "user")
+            .unwrap_or(false)
+        {
+            state.history.push(crate::Message {
+                role: "assistant".to_string(),
+                content: ceiling_msg.clone(),
+            });
+        }
+        app.status_message = ceiling_msg;
+    }
     app.is_generating = false;
-    terminal.draw(|frame| render_ui(frame, app, state))?;
+    terminal.draw(|frame| render_ui(frame, app, &state))?;
     Ok(())
 }
 

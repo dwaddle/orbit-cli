@@ -82,24 +82,22 @@ impl AdversarialReviewer {
         let primary_model = "anthropic/claude-sonnet-4.5";
         let candidates = crate::routing::get_failover_candidates(primary_model, &default_fallbacks);
 
+        let user_msg = crate::Message {
+            role: "user".to_string(),
+            content: user_prompt,
+        };
+
         for (idx, candidate) in candidates.iter().enumerate() {
+            let use_cache = crate::routing::supports_anthropic_cache_control(candidate);
+            let req_messages = crate::routing::build_cached_messages_with_context(
+                sys_prompt,
+                None,
+                std::slice::from_ref(&user_msg),
+                use_cache,
+            );
             let payload = serde_json::json!({
                 "model": candidate,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": sys_prompt,
-                                "cache_control": {
-                                    "type": "ephemeral"
-                                }
-                            }
-                        ]
-                    },
-                    {"role": "user", "content": user_prompt}
-                ],
+                "messages": req_messages,
                 "temperature": 0.1
             });
 

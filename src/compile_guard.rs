@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -6,9 +7,31 @@ use std::time::Instant;
 pub struct CompileResult {
     pub success: bool,
     pub command: String,
+    pub scope_key: String,
     pub duration_ms: u128,
     pub output: String,
     pub error_lines: Vec<String>,
+}
+
+/// Computes a scoped key for batch verification tracking so workspace-wide passes (`cargo`, `go`,
+/// `bun`, `npx tsc`) clear only failures from the exact same project root and runner, while
+/// per-file checks (`py_compile`, `bash -n`) are scoped to their individual file path.
+pub fn build_verify_scope_key(
+    root_dir: &Path,
+    program: &str,
+    args: &[String],
+    file_path: Option<&Path>,
+) -> String {
+    let is_workspace_wide = matches!(program, "cargo" | "go" | "bun")
+        || (program == "npx" && args.first().map(String::as_str) == Some("tsc"));
+    if is_workspace_wide {
+        format!("workspace:{}:{}", root_dir.display(), program)
+    } else {
+        let target = file_path
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| root_dir.display().to_string());
+        format!("file:{}", target)
+    }
 }
 
 /// Finds the project root directory starting from `start_dir` and walking upward.
@@ -81,6 +104,7 @@ pub fn run_compile_check(workspace_dir: &Path, file_path: Option<&Path>) -> Comp
                     return CompileResult {
                         success: true,
                         command: "none".to_string(),
+                        scope_key: String::new(),
                         duration_ms: 0,
                         output: format!("Skipped compile check for document file ({})", ext),
                         error_lines: Vec::new(),
@@ -121,6 +145,7 @@ pub fn run_compile_check(workspace_dir: &Path, file_path: Option<&Path>) -> Comp
             return CompileResult {
                 success: true,
                 command: "none".to_string(),
+                scope_key: String::new(),
                 duration_ms: 0,
                 output: "No build system (Cargo.toml, tsconfig.json, pyproject.toml, go.mod) detected. Compile check skipped.".to_string(),
                 error_lines: Vec::new(),
@@ -129,6 +154,7 @@ pub fn run_compile_check(workspace_dir: &Path, file_path: Option<&Path>) -> Comp
     };
 
     let full_cmd = format!("{} {}", program, args.join(" "));
+    let scope_key = build_verify_scope_key(&root_dir, &program, &args, file_path);
     let start = Instant::now();
 
     let mut cmd = Command::new(&program);
@@ -162,6 +188,7 @@ pub fn run_compile_check(workspace_dir: &Path, file_path: Option<&Path>) -> Comp
             CompileResult {
                 success,
                 command: full_cmd,
+                scope_key,
                 duration_ms,
                 output: combined.trim().to_string(),
                 error_lines,
@@ -170,6 +197,7 @@ pub fn run_compile_check(workspace_dir: &Path, file_path: Option<&Path>) -> Comp
         Err(e) => CompileResult {
             success: false,
             command: full_cmd,
+            scope_key,
             duration_ms,
             output: format!("Failed to launch compile runner '{}': {}", program, e),
             error_lines: vec![format!("Failed to execute: {}", e)],
@@ -177,19 +205,114 @@ pub fn run_compile_check(workspace_dir: &Path, file_path: Option<&Path>) -> Comp
     }
 }
 
+pub const MAX_VERIFY_RETRIES: u8 = 3;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum BatchVerifyOutcome {
+    #[default]
+    NotRun,
+    Passed,
+    Failed,
+}
+
+#[derive(Debug, Default)]
+pub struct BatchVerifyAccumulator {
+    ran: bool,
+    failed_scopes: HashSet<String>,
+}
+
+impl BatchVerifyAccumulator {
+    /// Records a single compile-guard execution keyed by its verification scope.
+    /// A pass clears only failures belonging to the exact same scope key (same project root +
+    /// workspace runner, or same individual file), preventing cross-language or cross-root masking.
+    pub fn record_result(&mut self, scope_key: &str, success: bool) {
+        self.ran = true;
+        if success {
+            self.failed_scopes.remove(scope_key);
+        } else {
+            self.failed_scopes.insert(scope_key.to_string());
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.ran = false;
+        self.failed_scopes.clear();
+    }
+
+    pub fn finalize(&mut self) -> BatchVerifyOutcome {
+        let ran = std::mem::replace(&mut self.ran, false);
+        let had_failure = !self.failed_scopes.is_empty();
+        self.failed_scopes.clear();
+        if !ran {
+            BatchVerifyOutcome::NotRun
+        } else if had_failure {
+            BatchVerifyOutcome::Failed
+        } else {
+            BatchVerifyOutcome::Passed
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyDecision {
+    NoChange,
+    Retry {
+        failures: u8,
+        max: u8,
+        should_escalate: bool,
+    },
+    Halt {
+        max: u8,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct VerifyTracker {
+    consecutive_failures: u8,
+}
+
+impl VerifyTracker {
+    pub fn record(&mut self, outcome: BatchVerifyOutcome) -> VerifyDecision {
+        match outcome {
+            BatchVerifyOutcome::Passed => {
+                self.consecutive_failures = 0;
+                VerifyDecision::NoChange
+            }
+            BatchVerifyOutcome::NotRun => VerifyDecision::NoChange,
+            BatchVerifyOutcome::Failed => {
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                if self.consecutive_failures >= MAX_VERIFY_RETRIES {
+                    VerifyDecision::Halt {
+                        max: MAX_VERIFY_RETRIES,
+                    }
+                } else {
+                    VerifyDecision::Retry {
+                        failures: self.consecutive_failures,
+                        max: MAX_VERIFY_RETRIES,
+                        should_escalate: self.consecutive_failures >= 2,
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub const COMPILE_GUARD_PASSED_MARKER: &str = "✅ [COMPILE GUARD PASSED]";
+pub const COMPILE_GUARD_FAILED_MARKER: &str = "❌ [COMPILE GUARD FAILED]";
+
 pub fn format_compile_banner(res: &CompileResult) -> String {
     if res.command == "none" {
         return "ℹ️ [COMPILE GUARD SKIPPED] No build system detected in workspace".to_string();
     }
     if res.success {
         format!(
-            "✅ [COMPILE GUARD PASSED] `{}` in {}ms",
-            res.command, res.duration_ms
+            "{} `{}` in {}ms",
+            COMPILE_GUARD_PASSED_MARKER, res.command, res.duration_ms
         )
     } else {
         let mut out = format!(
-            "❌ [COMPILE GUARD FAILED] `{}` ({}ms)\n\n",
-            res.command, res.duration_ms
+            "{} `{}` ({}ms)\n\n",
+            COMPILE_GUARD_FAILED_MARKER, res.command, res.duration_ms
         );
         let preview_lines: Vec<&str> = res.output.lines().take(20).collect();
         out.push_str(&preview_lines.join("\n"));
@@ -234,10 +357,103 @@ mod tests {
     }
 
     #[test]
+    fn test_batch_verify_accumulator_scoped_isolation() {
+        // 1. Unused batch -> NotRun
+        let mut empty = BatchVerifyAccumulator::default();
+        assert_eq!(empty.finalize(), BatchVerifyOutcome::NotRun);
+
+        // 2. Coupled Rust edit in the same workspace: fail then pass on same scope -> Passed
+        let mut coupled = BatchVerifyAccumulator::default();
+        let cargo_scope = build_verify_scope_key(
+            Path::new("/repo"),
+            "cargo",
+            &["check".to_string()],
+            Some(Path::new("/repo/src/lib.rs")),
+        );
+        coupled.record_result(&cargo_scope, false);
+        coupled.record_result(&cargo_scope, true);
+        assert_eq!(coupled.finalize(), BatchVerifyOutcome::Passed);
+
+        // 3. Polyglot batch: broken Python file + passing Rust cargo check -> MUST stay Failed
+        let mut polyglot = BatchVerifyAccumulator::default();
+        let py_scope = build_verify_scope_key(
+            Path::new("/repo/scripts"),
+            "python3",
+            &["-m".to_string(), "py_compile".to_string()],
+            Some(Path::new("/repo/scripts/broken.py")),
+        );
+        polyglot.record_result(&py_scope, false);
+        polyglot.record_result(&cargo_scope, true);
+        assert_eq!(polyglot.finalize(), BatchVerifyOutcome::Failed);
+
+        // 4. Monorepo cross-root batch: failing backend cargo + passing frontend tsc -> MUST stay Failed
+        let mut monorepo = BatchVerifyAccumulator::default();
+        let backend_scope = build_verify_scope_key(
+            Path::new("/repo/backend"),
+            "cargo",
+            &["check".to_string()],
+            None,
+        );
+        let frontend_scope = build_verify_scope_key(
+            Path::new("/repo/frontend"),
+            "npx",
+            &["tsc".to_string(), "--noEmit".to_string()],
+            None,
+        );
+        monorepo.record_result(&backend_scope, false);
+        monorepo.record_result(&frontend_scope, true);
+        assert_eq!(monorepo.finalize(), BatchVerifyOutcome::Failed);
+    }
+
+    #[test]
+    fn test_verify_tracker_retry_escalate_halt_and_preserve() {
+        let mut tracker = VerifyTracker::default();
+        assert_eq!(
+            tracker.record(BatchVerifyOutcome::Failed),
+            VerifyDecision::Retry {
+                failures: 1,
+                max: MAX_VERIFY_RETRIES,
+                should_escalate: false,
+            }
+        );
+        assert_eq!(
+            tracker.record(BatchVerifyOutcome::NotRun),
+            VerifyDecision::NoChange
+        );
+        assert_eq!(
+            tracker.record(BatchVerifyOutcome::Failed),
+            VerifyDecision::Retry {
+                failures: 2,
+                max: MAX_VERIFY_RETRIES,
+                should_escalate: true,
+            }
+        );
+        assert_eq!(
+            tracker.record(BatchVerifyOutcome::Failed),
+            VerifyDecision::Halt {
+                max: MAX_VERIFY_RETRIES,
+            }
+        );
+        assert_eq!(
+            tracker.record(BatchVerifyOutcome::Passed),
+            VerifyDecision::NoChange
+        );
+        assert_eq!(
+            tracker.record(BatchVerifyOutcome::Failed),
+            VerifyDecision::Retry {
+                failures: 1,
+                max: MAX_VERIFY_RETRIES,
+                should_escalate: false,
+            }
+        );
+    }
+
+    #[test]
     fn test_format_compile_banner_success() {
         let res = CompileResult {
             success: true,
             command: "cargo check".to_string(),
+            scope_key: "workspace:.:cargo".to_string(),
             duration_ms: 45,
             output: "".to_string(),
             error_lines: vec![],
@@ -251,6 +467,7 @@ mod tests {
         let res = CompileResult {
             success: false,
             command: "cargo check".to_string(),
+            scope_key: "workspace:.:cargo".to_string(),
             duration_ms: 120,
             output: "error[E0425]: cannot find value `x` in this scope".to_string(),
             error_lines: vec!["error[E0425]: cannot find value `x` in this scope".to_string()],

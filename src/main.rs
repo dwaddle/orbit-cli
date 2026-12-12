@@ -40,7 +40,6 @@ pub mod notify;
 pub mod outline;
 pub mod patch;
 pub mod plan;
-pub mod query_cache;
 pub mod release_gen;
 pub mod repl;
 pub mod repo_map;
@@ -210,7 +209,9 @@ pub struct AgentState {
     pub active_sandbox: Arc<Mutex<Option<worktree::WorktreeSandbox>>>,
     pub tool_permissions: security::ToolPermissions,
     pub secret_redactor: security::SecretRedactor,
-    pub query_cache: query_cache::QueryCache,
+    pub escalated_to_heavy: bool,
+    pub active_turn_prompt: Option<String>,
+    pub batch_verify_outcome: Mutex<compile_guard::BatchVerifyAccumulator>,
     pub project_memory: Option<memory::ProjectMemory>,
     pub working_memory: Mutex<memory::WorkingMemory>,
     pub long_term_memory: Mutex<memory::LongTermMemory>,
@@ -296,7 +297,6 @@ impl AgentState {
         let metrics = metrics::SessionMetrics::new();
         let tool_permissions = security::ToolPermissions::default();
         let secret_redactor = security::SecretRedactor::default();
-        let query_cache = query_cache::QueryCache::default();
         let project_memory = memory::ProjectMemory::load_or_init(&workspace_dir).ok();
         let working_memory = Mutex::new(memory::WorkingMemory::new());
         let long_term_memory =
@@ -328,7 +328,9 @@ impl AgentState {
             active_sandbox: Arc::new(Mutex::new(None)),
             tool_permissions,
             secret_redactor,
-            query_cache,
+            escalated_to_heavy: false,
+            active_turn_prompt: None,
+            batch_verify_outcome: Mutex::new(compile_guard::BatchVerifyAccumulator::default()),
             project_memory,
             working_memory,
             long_term_memory,
@@ -500,7 +502,8 @@ impl AgentState {
         }
     }
 
-    pub fn system_prompt(&self) -> String {
+    /// Static, turn-invariant system prompt prefix suitable for Anthropic/OpenRouter prompt caching.
+    pub fn static_system_prompt(&self) -> String {
         let base = "You are Orbit, an autonomous AI coding and security engineer paired with a developer in an interactive CLI session.\n\
         You run directly on the user's local operating system (Linux) and have full access to execute local CLI tools, scripts, binaries, and system commands via ```tool:run_command.\n\
         When the user asks you to run a program, test an endpoint, scan a target, execute tests, or check system status, USE ```tool:run_command to execute it directly on the local machine.\n\
@@ -596,30 +599,6 @@ impl AgentState {
             prompt.push_str(&rules.format_for_prompt());
         }
 
-        {
-            let stm = self.working_memory.lock_safe();
-            let scratchpad = stm.format_scratchpad();
-            if !scratchpad.trim().is_empty() {
-                prompt.push_str("\n## WORKING MEMORY (Active Task Scratchpad):\n");
-                prompt.push_str(&scratchpad);
-                prompt.push('\n');
-            }
-        }
-
-        {
-            let ltm = self.long_term_memory.lock_safe();
-            let context_snippet = self
-                .history
-                .last()
-                .map(|m| m.content.as_str())
-                .unwrap_or("");
-            if let Some(injection) = ltm.format_prompt_injection(context_snippet) {
-                prompt.push_str("\n## LEARNED PROJECT INSIGHTS (Long-Term Memory):\n");
-                prompt.push_str(&injection);
-                prompt.push('\n');
-            }
-        }
-
         if !self.mcp_tools.is_empty() {
             prompt.push_str("## MCP TOOLS:\n");
             for t in &self.mcp_tools {
@@ -650,6 +629,160 @@ impl AgentState {
         prompt.push_str(
             "Never duplicate or repeat the full source code of written or modified files in your conversational markdown prose. Explain your changes in 1-2 concise bullet points; let ```tool:write_file or ```tool:apply_patch perform the file modifications directly.\nKeep all responses direct, technical, direct, and concise in GitHub markdown.",
         );
+        prompt
+    }
+
+    /// Returns the latched user prompt for the active turn (surviving mid-turn history compaction),
+    /// falling back to the latest non-tool user message in history.
+    pub fn current_user_prompt(&self) -> &str {
+        if let Some(ref latched) = self.active_turn_prompt {
+            return latched.as_str();
+        }
+        self.history
+            .iter()
+            .rev()
+            .find(|m| m.role == "user" && !m.content.starts_with("[TOOL OUTPUT ("))
+            .map(|m| m.content.as_str())
+            .unwrap_or("")
+    }
+
+    /// Resolves the target model and display tier badge for the current completion turn.
+    pub fn resolve_turn_model(&self) -> (String, &'static str) {
+        if self.escalated_to_heavy {
+            (self.config.heavy_model.clone(), " [Heavy-Tier Escalated]")
+        } else if self.config.cascading_enabled {
+            match routing::classify_prompt_tier(self.current_user_prompt()) {
+                routing::ModelTier::Fast => (self.config.fast_model.clone(), " [Fast-Tier]"),
+                routing::ModelTier::Heavy => (self.config.heavy_model.clone(), " [Heavy-Tier]"),
+            }
+        } else {
+            (self.config.active_model.clone(), "")
+        }
+    }
+
+    /// Resolves the context window limit for the model selected for the current turn.
+    pub fn active_context_limit(&self) -> usize {
+        let (turn_model, _) = self.resolve_turn_model();
+        self.available_models
+            .iter()
+            .find(|m| m.id == turn_model)
+            .and_then(|m| m.context_length)
+            .map(|c| c as usize)
+            .unwrap_or(context::DEFAULT_CONTEXT_LIMIT)
+    }
+
+    pub fn reset_batch_verify_outcome(&self) {
+        self.batch_verify_outcome.lock_safe().reset();
+    }
+
+    pub fn take_batch_verify_outcome(&self) -> compile_guard::BatchVerifyOutcome {
+        self.batch_verify_outcome.lock_safe().finalize()
+    }
+
+    /// Applies the bounded verify-retry state machine to the structured compile-guard outcome
+    /// recorded during the last tool batch. Shared by both REPL and TUI loops.
+    pub fn apply_verify_decision(
+        &mut self,
+        tracker: &mut compile_guard::VerifyTracker,
+        combined_output: &mut String,
+    ) -> VerifyStepOutcome {
+        let outcome = self.take_batch_verify_outcome();
+        if !self.config.compile_guard_enabled || !self.config.self_healing_enabled {
+            return VerifyStepOutcome::Continue { escalated: false };
+        }
+        match tracker.record(outcome) {
+            compile_guard::VerifyDecision::NoChange => {
+                VerifyStepOutcome::Continue { escalated: false }
+            }
+            compile_guard::VerifyDecision::Halt { max } => {
+                let stop_message = format!(
+                    "🛑 Verifier failed {} consecutive times; pausing autonomous edits for user guidance.",
+                    max
+                );
+                if !combined_output.is_empty() {
+                    self.history.push(Message {
+                        role: "user".to_string(),
+                        content: combined_output.trim_end().to_string(),
+                    });
+                }
+                self.history.push(Message {
+                    role: "assistant".to_string(),
+                    content: stop_message.clone(),
+                });
+                VerifyStepOutcome::Halt { stop_message }
+            }
+            compile_guard::VerifyDecision::Retry {
+                failures,
+                max,
+                should_escalate,
+            } => {
+                let mut escalated = false;
+                if should_escalate
+                    && self.config.cascading_enabled
+                    && !self.escalated_to_heavy
+                    && self.resolve_turn_model().0 != self.config.heavy_model
+                {
+                    self.escalated_to_heavy = true;
+                    escalated = true;
+                }
+                combined_output.push_str(&format!(
+                    "[VERIFIER FAILED {}/{}]: Fix the root cause of the compile/check error above before proceeding.\n",
+                    failures, max
+                ));
+                VerifyStepOutcome::Continue { escalated }
+            }
+        }
+    }
+
+    /// Dynamic per-turn working memory and relevant long-term insights (kept separate from the
+    /// static system prompt so OpenRouter/Anthropic prompt caches stay valid across turns).
+    pub fn dynamic_memory_context(&self) -> Option<String> {
+        if !self.config.tools_enabled {
+            return None;
+        }
+        let mut ctx = String::new();
+        {
+            let stm = self.working_memory.lock_safe();
+            let scratchpad = stm.format_scratchpad();
+            if !scratchpad.trim().is_empty() {
+                ctx.push_str("## WORKING MEMORY (Active Task Scratchpad):\n");
+                ctx.push_str(&scratchpad);
+                ctx.push('\n');
+            }
+        }
+        {
+            let ltm = self.long_term_memory.lock_safe();
+            let current = self.current_user_prompt();
+            let context_snippet = if !current.is_empty() {
+                current
+            } else {
+                self.history
+                    .last()
+                    .map(|m| m.content.as_str())
+                    .unwrap_or("")
+            };
+            if let Some(injection) = ltm.format_prompt_injection(context_snippet) {
+                if !ctx.is_empty() {
+                    ctx.push('\n');
+                }
+                ctx.push_str("## LEARNED PROJECT INSIGHTS (Long-Term Memory):\n");
+                ctx.push_str(&injection);
+                ctx.push('\n');
+            }
+        }
+        if ctx.trim().is_empty() {
+            None
+        } else {
+            Some(ctx)
+        }
+    }
+
+    pub fn system_prompt(&self) -> String {
+        let mut prompt = self.static_system_prompt();
+        if let Some(dyn_ctx) = self.dynamic_memory_context() {
+            prompt.push('\n');
+            prompt.push_str(&dyn_ctx);
+        }
         prompt
     }
 
@@ -743,6 +876,46 @@ impl AgentState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyStepOutcome {
+    Continue { escalated: bool },
+    Halt { stop_message: String },
+}
+
+/// RAII guard that latches `active_turn_prompt` for the lifetime of an interactive turn
+/// and guarantees cleanup of `active_turn_prompt` and `escalated_to_heavy` on any exit path.
+pub struct TurnStateGuard<'a> {
+    state: &'a mut AgentState,
+}
+
+impl<'a> TurnStateGuard<'a> {
+    pub fn enter(state: &'a mut AgentState, prompt: &str) -> Self {
+        state.escalated_to_heavy = false;
+        state.active_turn_prompt = Some(prompt.to_string());
+        Self { state }
+    }
+}
+
+impl std::ops::Deref for TurnStateGuard<'_> {
+    type Target = AgentState;
+    fn deref(&self) -> &Self::Target {
+        self.state
+    }
+}
+
+impl std::ops::DerefMut for TurnStateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.state
+    }
+}
+
+impl Drop for TurnStateGuard<'_> {
+    fn drop(&mut self) {
+        self.state.escalated_to_heavy = false;
+        self.state.active_turn_prompt = None;
+    }
+}
+
 pub enum StreamOutputMode {
     TerminalRepl { syntax_highlighting: bool },
     Channel(tokio::sync::mpsc::UnboundedSender<String>),
@@ -770,37 +943,27 @@ pub async fn stream_completion_internal(
     state: &AgentState,
     mode: StreamOutputMode,
 ) -> Result<String> {
-    // 1. Hybrid Cascading Model Resolution:
-    let last_user_prompt = state
-        .history
-        .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .map(|m| m.content.as_str())
-        .unwrap_or("");
+    // 1. Hybrid System-1 / System-2 Cascading Model Resolution (using latched real user turn):
+    let (target_model, tier_note) = state.resolve_turn_model();
 
-    let (target_model, tier_note) = if state.config.cascading_enabled {
-        let tier = routing::classify_prompt_tier(last_user_prompt);
-        match tier {
-            routing::ModelTier::Fast => (state.config.fast_model.clone(), " [Fast-Tier]"),
-            routing::ModelTier::Heavy => (state.config.heavy_model.clone(), " [Heavy-Tier]"),
-        }
-    } else {
-        (state.config.active_model.clone(), "")
-    };
-
-    // 2. Prompt Caching Header Construction:
-    let req_messages = routing::build_cached_messages(
-        &state.system_prompt(),
-        &state.history,
-        state.config.prompt_caching,
-    );
+    // 2. Separate static cacheable system prompt from dynamic per-turn memory context:
+    let static_sys_prompt = state.static_system_prompt();
+    let dynamic_mem_ctx = state.dynamic_memory_context();
 
     // 3. Failover Candidate Chain Resolution:
     let candidates = routing::get_failover_candidates(&target_model, &state.config.fallback_models);
     let is_terminal = matches!(mode, StreamOutputMode::TerminalRepl { .. });
 
     for (candidate_idx, model_candidate) in candidates.iter().enumerate() {
+        let use_cache = state.config.prompt_caching
+            && routing::supports_anthropic_cache_control(model_candidate);
+        let req_messages = routing::build_cached_messages_with_context(
+            &static_sys_prompt,
+            dynamic_mem_ctx.as_deref(),
+            &state.history,
+            use_cache,
+        );
+
         let mut spinner = if is_terminal {
             Some(spinner::Spinner::start(format!(
                 "Thinking [{}]{}...",
@@ -899,11 +1062,7 @@ pub async fn stream_completion_internal(
         } else {
             ""
         };
-        let cache_badge = if state.config.prompt_caching {
-            " [Cached]"
-        } else {
-            ""
-        };
+        let cache_badge = if use_cache { " [Cached]" } else { "" };
 
         let start_time = std::time::Instant::now();
         let mut ttft_ms: Option<u128> = None;
@@ -981,7 +1140,7 @@ pub async fn stream_completion_internal(
         let usage = parsed_usage.unwrap_or_else(|| {
             let p = context::estimate_tokens(&format!("{:?}", req_messages)) as u64;
             let c = context::estimate_tokens(&full_text) as u64;
-            let cached = if state.config.prompt_caching {
+            let cached = if use_cache {
                 p.saturating_mul(8) / 10
             } else {
                 0
@@ -1534,5 +1693,198 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_static_and_dynamic_prompt_separation_skips_tool_outputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = AgentState::new(Some(temp.path().to_path_buf())).unwrap();
+        state.config.tools_enabled = true;
+
+        let _ = execute_tool_quiet(
+            "store_insight",
+            "category: architecture\nkeywords: postgres, migration\ninsight: Always run migrations in a transaction.",
+            &state,
+        )
+        .await;
+        state
+            .working_memory
+            .lock_safe()
+            .set_goal("Fix postgres migration");
+
+        state.history.push(Message {
+            role: "user".to_string(),
+            content: "Fix the postgres migration script".to_string(),
+        });
+        state.history.push(Message {
+            role: "assistant".to_string(),
+            content: "Running check".to_string(),
+        });
+        state.history.push(Message {
+            role: "user".to_string(),
+            content: "[TOOL OUTPUT (run_command)]:\nunrelated stdout".to_string(),
+        });
+
+        let static_sys = state.static_system_prompt();
+        assert!(!static_sys.contains("WORKING MEMORY"));
+        assert!(!static_sys.contains("LEARNED PROJECT INSIGHTS"));
+
+        let dyn_ctx = state
+            .dynamic_memory_context()
+            .expect("dynamic memory context should be populated");
+        assert!(dyn_ctx.contains("Fix postgres migration"));
+        assert!(dyn_ctx.contains("Always run migrations in a transaction"));
+    }
+
+    #[test]
+    fn test_resolve_turn_model_latch_and_escalation() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = AgentState::new(Some(temp.path().to_path_buf())).unwrap();
+        state.config.cascading_enabled = true;
+        state.config.fast_model = "google/gemini-2.5-flash".to_string();
+        state.config.heavy_model = "anthropic/claude-sonnet-4.5".to_string();
+
+        // Latched Heavy prompt survives mid-turn history compaction and resets on drop
+        {
+            let mut guard = TurnStateGuard::enter(&mut state, "refactor the routing engine");
+            guard.history.push(Message {
+                role: "user".to_string(),
+                content: "[TOOL OUTPUT (run_command)]:\nshort output".to_string(),
+            });
+            let (model, note) = guard.resolve_turn_model();
+            assert_eq!(model, "anthropic/claude-sonnet-4.5");
+            assert_eq!(note, " [Heavy-Tier]");
+        }
+        assert!(state.active_turn_prompt.is_none());
+        assert!(!state.escalated_to_heavy);
+
+        // Fast prompt escalates to Heavy when escalated_to_heavy is set
+        {
+            let mut guard = TurnStateGuard::enter(&mut state, "show status");
+            let (fast_model, fast_note) = guard.resolve_turn_model();
+            assert_eq!(fast_model, "google/gemini-2.5-flash");
+            assert_eq!(fast_note, " [Fast-Tier]");
+
+            guard.escalated_to_heavy = true;
+            let (esc_model, esc_note) = guard.resolve_turn_model();
+            assert_eq!(esc_model, "anthropic/claude-sonnet-4.5");
+            assert_eq!(esc_note, " [Heavy-Tier Escalated]");
+        }
+        assert!(state.active_turn_prompt.is_none());
+        assert!(!state.escalated_to_heavy);
+    }
+
+    #[test]
+    fn test_apply_verify_decision_escalation_halt_and_guards() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = AgentState::new(Some(temp.path().to_path_buf())).unwrap();
+        state.config.compile_guard_enabled = true;
+        state.config.self_healing_enabled = true;
+        state.config.cascading_enabled = true;
+        state.config.fast_model = "google/gemini-2.5-flash".to_string();
+        state.config.heavy_model = "anthropic/claude-sonnet-4.5".to_string();
+        state.active_turn_prompt = Some("show status".to_string());
+
+        let mut tracker = compile_guard::VerifyTracker::default();
+
+        // 1st failure: retry without escalation
+        state
+            .batch_verify_outcome
+            .lock_safe()
+            .record_result("workspace:/repo:cargo", false);
+        let mut out1 = "[TOOL OUTPUT (write_file)]:\nerr".to_string();
+        assert_eq!(
+            state.apply_verify_decision(&mut tracker, &mut out1),
+            VerifyStepOutcome::Continue { escalated: false }
+        );
+        assert!(!state.escalated_to_heavy);
+        assert!(out1.contains("[VERIFIER FAILED 1/3]"));
+
+        // 2nd failure on Fast-Tier: escalates to Heavy-Tier
+        state
+            .batch_verify_outcome
+            .lock_safe()
+            .record_result("workspace:/repo:cargo", false);
+        let mut out2 = "[TOOL OUTPUT (write_file)]:\nerr2".to_string();
+        assert_eq!(
+            state.apply_verify_decision(&mut tracker, &mut out2),
+            VerifyStepOutcome::Continue { escalated: true }
+        );
+        assert!(state.escalated_to_heavy);
+        assert!(out2.contains("[VERIFIER FAILED 2/3]"));
+
+        // 3rd failure: halts and pushes user tool output + assistant stop message
+        state
+            .batch_verify_outcome
+            .lock_safe()
+            .record_result("workspace:/repo:cargo", false);
+        let mut out3 = "[TOOL OUTPUT (write_file)]:\nerr3".to_string();
+        let res3 = state.apply_verify_decision(&mut tracker, &mut out3);
+        assert!(matches!(res3, VerifyStepOutcome::Halt { .. }));
+        assert_eq!(state.history.len(), 2);
+        assert_eq!(state.history[0].role, "user");
+        assert_eq!(state.history[1].role, "assistant");
+
+        // Already on Heavy-Tier: 2nd failure MUST NOT report fake escalation
+        state.escalated_to_heavy = false;
+        state.active_turn_prompt = Some("refactor router".to_string());
+        let mut heavy_tracker = compile_guard::VerifyTracker::default();
+        state
+            .batch_verify_outcome
+            .lock_safe()
+            .record_result("workspace:/repo:cargo", false);
+        let _ = state.apply_verify_decision(&mut heavy_tracker, &mut String::new());
+        state
+            .batch_verify_outcome
+            .lock_safe()
+            .record_result("workspace:/repo:cargo", false);
+        assert_eq!(
+            state.apply_verify_decision(&mut heavy_tracker, &mut String::new()),
+            VerifyStepOutcome::Continue { escalated: false }
+        );
+        assert!(!state.escalated_to_heavy);
+
+        // /heal disabled: bypasses retry/halt
+        state.config.self_healing_enabled = false;
+        state
+            .batch_verify_outcome
+            .lock_safe()
+            .record_result("workspace:/repo:cargo", false);
+        assert_eq!(
+            state.apply_verify_decision(&mut heavy_tracker, &mut String::new()),
+            VerifyStepOutcome::Continue { escalated: false }
+        );
+    }
+
+    #[test]
+    fn test_active_context_limit_follows_resolved_turn_model() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = AgentState::new(Some(temp.path().to_path_buf())).unwrap();
+        state.config.cascading_enabled = true;
+        state.config.active_model = "anthropic/claude-sonnet-4.5".to_string();
+        state.config.fast_model = "qwen/qwen-2.5-coder-32b-instruct".to_string();
+        state.config.heavy_model = "anthropic/claude-sonnet-4.5".to_string();
+        state.available_models = vec![
+            OpenRouterModel {
+                id: "anthropic/claude-sonnet-4.5".to_string(),
+                name: "Claude Sonnet".to_string(),
+                context_length: Some(200_000),
+                pricing: None,
+            },
+            OpenRouterModel {
+                id: "qwen/qwen-2.5-coder-32b-instruct".to_string(),
+                name: "Qwen 32B".to_string(),
+                context_length: Some(32_768),
+                pricing: None,
+            },
+        ];
+
+        // Fast prompt uses fast_model context window (32,768), not active_model (200,000)
+        state.active_turn_prompt = Some("show main.rs".to_string());
+        assert_eq!(state.active_context_limit(), 32_768);
+
+        // Escalated turn uses heavy_model context window (200,000)
+        state.escalated_to_heavy = true;
+        assert_eq!(state.active_context_limit(), 200_000);
     }
 }
