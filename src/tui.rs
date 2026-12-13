@@ -16,7 +16,7 @@ use std::io::{self, Stdout};
 use std::path::Path;
 
 use crate::modal_prompt::{is_line_continuation, strip_line_continuation};
-use crate::outline::{is_home_or_root, is_ignored_path};
+use crate::outline::is_home_or_root;
 use crate::security::SafeLock;
 use crate::subagent::SubagentStatus;
 use crate::AgentState;
@@ -137,7 +137,7 @@ fn collect_file_tree(current_dir: &Path, base_dir: &Path, depth: usize, out: &mu
             break;
         }
         let path = entry.path();
-        if is_ignored_path(&path) {
+        if crate::outline::is_ignored_path_in_root(&path, base_dir) {
             continue;
         }
 
@@ -168,6 +168,7 @@ impl Drop for TuiTerminalGuard {
 
 /// Runs the fullscreen Ratatui TUI mode for Orbit CLI.
 pub async fn run_tui(state: &mut AgentState) -> Result<()> {
+    crate::modal_prompt::install_terminal_panic_hook();
     enable_raw_mode()?;
     let _terminal_guard = TuiTerminalGuard;
     let mut stdout = io::stdout();

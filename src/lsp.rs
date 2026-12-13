@@ -80,16 +80,30 @@ pub fn encode_lsp_message(payload: &Value) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+pub const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LSP_HEADER_LINES: usize = 64;
+const MAX_LSP_HEADER_LINE_BYTES: usize = 8 * 1024;
+
 pub fn decode_lsp_message<R: Read>(reader: &mut BufReader<R>) -> Result<Option<Value>> {
     let mut content_length: Option<usize> = None;
 
-    loop {
-        let mut line = String::new();
-        let bytes_read = reader.read_line(&mut line)?;
+    for header_idx in 0..MAX_LSP_HEADER_LINES {
+        let mut raw_line = Vec::new();
+        let bytes_read = reader
+            .by_ref()
+            .take((MAX_LSP_HEADER_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut raw_line)?;
         if bytes_read == 0 {
             return Ok(None);
         }
+        if raw_line.len() > MAX_LSP_HEADER_LINE_BYTES {
+            return Err(anyhow!(
+                "LSP header line exceeded maximum allowed {} bytes",
+                MAX_LSP_HEADER_LINE_BYTES
+            ));
+        }
 
+        let line = String::from_utf8_lossy(&raw_line);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             // End of headers
@@ -99,9 +113,19 @@ pub fn decode_lsp_message<R: Read>(reader: &mut BufReader<R>) -> Result<Option<V
         if let Some(val) = trimmed.strip_prefix("Content-Length:") {
             content_length = val.trim().parse::<usize>().ok();
         }
+        if header_idx + 1 == MAX_LSP_HEADER_LINES {
+            return Err(anyhow!("LSP header exceeded maximum line count"));
+        }
     }
 
     let len = content_length.ok_or_else(|| anyhow!("Missing Content-Length in LSP header"))?;
+    if len > MAX_LSP_MESSAGE_BYTES {
+        return Err(anyhow!(
+            "LSP Content-Length {} exceeds maximum allowed {} bytes",
+            len,
+            MAX_LSP_MESSAGE_BYTES
+        ));
+    }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
 
@@ -122,6 +146,11 @@ impl LspClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         crate::security::scrub_sensitive_env(&mut cmd);
         let child = cmd.spawn()?;
 
@@ -170,8 +199,56 @@ impl LspClient {
 
 impl Drop for LspClient {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let pgid = self.child.id();
+            let _ = Command::new("kill")
+                .args(["-KILL", &format!("-{}", pgid)])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let _ = self.child.kill();
+        let _ = self.child.wait();
     }
+}
+
+fn recv_lsp_response(
+    msg_rx: &std::sync::mpsc::Receiver<Result<Option<Value>>>,
+    expected_id: u64,
+    deadline: std::time::Instant,
+) -> Result<Option<Value>> {
+    for _ in 0..10_000 {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return Ok(None);
+        }
+        match msg_rx.recv_timeout(rem) {
+            Ok(Ok(Some(msg))) => {
+                // Surface protocol-level JSON-RPC errors where id is null
+                if msg.get("id").is_some_and(|v| v.is_null()) {
+                    if let Some(err) = msg.get("error").filter(|e| !e.is_null()) {
+                        return Err(anyhow!("LSP protocol error: {}", err));
+                    }
+                }
+                // Ignore server-to-client requests (which have both `id` and `method`)
+                if msg.get("method").is_none()
+                    && msg.get("id").and_then(|v| v.as_u64()) == Some(expected_id)
+                {
+                    if let Some(err) = msg.get("error").filter(|e| !e.is_null()) {
+                        return Err(anyhow!("LSP server returned error: {}", err));
+                    }
+                    return Ok(msg.get("result").cloned());
+                }
+            }
+            Ok(Ok(None)) => return Ok(None),
+            Ok(Err(e)) => return Err(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Ok(None),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+        }
+    }
+    Ok(None)
 }
 
 pub fn execute_lsp_query(
@@ -215,17 +292,33 @@ pub fn execute_lsp_query(
             }
         }
     });
-    let _init_id = client.send_request("initialize", init_params)?;
+    let init_id = client.send_request("initialize", init_params)?;
 
     let stdout = client
         .child
         .stdout
         .take()
         .ok_or_else(|| anyhow!("Failed to capture LSP stdout"))?;
-    let mut reader = BufReader::new(stdout);
 
-    // Read initialize response
-    let _ = decode_lsp_message(&mut reader)?;
+    // Bounded background reader channel so initialize + query reads enforce a hard wall-clock deadline
+    let (msg_tx, msg_rx) = std::sync::mpsc::sync_channel::<Result<Option<Value>>>(256);
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let decoded = decode_lsp_message(&mut reader);
+            let done = matches!(decoded, Ok(None) | Err(_));
+            if msg_tx.send(decoded).is_err() || done {
+                break;
+            }
+        }
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+
+    // Read initialize response (skipping any pre-init log notifications)
+    if recv_lsp_response(&msg_rx, init_id, deadline)?.is_none() {
+        return Ok("LSP initialize timed out or server exited before responding.".to_string());
+    }
 
     // 2. Initialized notification
     client.send_notification("initialized", json!({}))?;
@@ -274,18 +367,8 @@ pub fn execute_lsp_query(
         _ => return Err(anyhow!("Unsupported LSP query type: {}", query_type)),
     };
 
-    // 5. Read responses until we find matching query_id
-    let mut response_result = None;
-    for _ in 0..15 {
-        if let Ok(Some(msg)) = decode_lsp_message(&mut reader) {
-            if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
-                if id == query_id {
-                    response_result = msg.get("result").cloned();
-                    break;
-                }
-            }
-        }
-    }
+    // 5. Read responses until we find matching query_id (with hard deadline)
+    let response_result = recv_lsp_response(&msg_rx, query_id, deadline)?;
 
     match response_result {
         Some(res) => {
@@ -346,5 +429,77 @@ pub mod tests {
         // 'which' or 'sh' should definitely be found on Linux
         assert!(LspDetector::has_binary("sh"));
         assert!(!LspDetector::has_binary("non_existent_fake_binary_xyz_123"));
+    }
+
+    #[test]
+    fn test_decode_lsp_rejects_oversized_content_length() {
+        let header = format!("Content-Length: {}\r\n\r\n", MAX_LSP_MESSAGE_BYTES + 1);
+        let mut reader = BufReader::new(header.as_bytes());
+        let err = decode_lsp_message(&mut reader).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum allowed"));
+    }
+
+    #[test]
+    fn test_decode_lsp_rejects_oversized_header_line() {
+        let huge_header = format!(
+            "X-Junk: {}\r\n\r\n",
+            "a".repeat(MAX_LSP_HEADER_LINE_BYTES + 16)
+        );
+        let mut reader = BufReader::new(huge_header.as_bytes());
+        let err = decode_lsp_message(&mut reader).unwrap_err();
+        assert!(err.to_string().contains("header line exceeded"));
+    }
+
+    #[test]
+    fn test_recv_lsp_response_filters_server_requests_surfaces_null_id_and_times_out() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Option<Value>>>(16);
+        // Server-to-client request colliding on id=1 must be ignored
+        tx.send(Ok(Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "window/workDoneProgress/create",
+            "params": {}
+        }))))
+        .unwrap();
+        // Matching response with error: null must succeed
+        tx.send(Ok(Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": null,
+            "result": {"ok": true}
+        }))))
+        .unwrap();
+        let res = recv_lsp_response(
+            &rx,
+            1,
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res["ok"], true);
+
+        // id: null protocol error must surface immediately
+        tx.send(Ok(Some(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {"code": -32700, "message": "Parse error"}
+        }))))
+        .unwrap();
+        let err = recv_lsp_response(
+            &rx,
+            2,
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("LSP protocol error"));
+
+        // Expired deadline returns Ok(None) without blocking
+        let timed_out = recv_lsp_response(
+            &rx,
+            3,
+            std::time::Instant::now() + std::time::Duration::from_millis(20),
+        )
+        .unwrap();
+        assert!(timed_out.is_none());
     }
 }

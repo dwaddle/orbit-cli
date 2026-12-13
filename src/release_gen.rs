@@ -34,13 +34,18 @@ pub struct ReleaseOrchestrator;
 
 impl ReleaseOrchestrator {
     pub fn get_latest_git_tag(workspace: &Path) -> Option<String> {
-        let output = Command::new("git")
-            .args(["describe", "--tags", "--abbrev=0"])
-            .current_dir(workspace)
-            .output()
-            .ok()?;
+        let mut cmd = Command::new("git");
+        cmd.args(["describe", "--tags", "--abbrev=0"])
+            .current_dir(workspace);
+        crate::security::scrub_sensitive_env(&mut cmd);
+        let output = crate::security::run_command_bounded(
+            cmd,
+            std::time::Duration::from_secs(30),
+            64 * 1024,
+        )
+        .ok()?;
 
-        if output.status.success() {
+        if output.success {
             let tag = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if !tag.is_empty() {
                 Some(tag)
@@ -55,15 +60,31 @@ impl ReleaseOrchestrator {
     pub fn get_commits_since_tag(workspace: &Path, tag: Option<&str>) -> Result<Vec<CommitEntry>> {
         let mut cmd = Command::new("git");
         cmd.current_dir(workspace);
+        crate::security::scrub_sensitive_env(&mut cmd);
 
         if let Some(t) = tag {
-            cmd.args(["log", &format!("{}..HEAD", t), "--pretty=format:%h|%s"]);
+            let trimmed = t.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') {
+                return Err(anyhow!("Invalid git tag '{}'", t));
+            }
+            cmd.args([
+                "log",
+                &format!("{}..HEAD", trimmed),
+                "--pretty=format:%h|%s",
+            ]);
         } else {
             cmd.args(["log", "-n", "50", "--pretty=format:%h|%s"]);
         }
 
-        let output = cmd.output()?;
-        if !output.status.success() {
+        let output = crate::security::run_command_bounded(
+            cmd,
+            std::time::Duration::from_secs(30),
+            512 * 1024,
+        )?;
+        if output.timed_out {
+            return Err(anyhow!("git log timed out while reading commits"));
+        }
+        if !output.success {
             return Err(anyhow!(
                 "Failed to read git commits: {}",
                 String::from_utf8_lossy(&output.stderr)
@@ -97,9 +118,13 @@ impl ReleaseOrchestrator {
 
         let (commit_type, scope) = if let Some(open) = raw_type.find('(') {
             if let Some(close) = raw_type.find(')') {
-                let ct = &raw_type[..open];
-                let sc = &raw_type[open + 1..close];
-                (ct.trim_end_matches('!'), Some(sc.to_string()))
+                if open < close {
+                    let ct = &raw_type[..open];
+                    let sc = &raw_type[open + 1..close];
+                    (ct.trim_end_matches('!'), Some(sc.to_string()))
+                } else {
+                    (raw_type.trim_end_matches('!'), None)
+                }
             } else {
                 (raw_type.trim_end_matches('!'), None)
             }
@@ -162,16 +187,23 @@ impl ReleaseOrchestrator {
             return Err(anyhow!("Cargo.toml not found in {}", workspace.display()));
         }
         let content = fs::read_to_string(&cargo_toml)?;
+        let mut in_package = false;
         for line in content.lines() {
             let trimmed = line.trim();
-            if trimmed.starts_with("version =") {
+            if trimmed.starts_with('[') {
+                in_package = trimmed == "[package]";
+                continue;
+            }
+            if in_package && trimmed.starts_with("version =") {
                 if let Some(val) = trimmed.split('=').nth(1) {
                     let v = val.trim().trim_matches('"').trim_matches('\'');
                     return Ok(v.to_string());
                 }
             }
         }
-        Err(anyhow!("Version key not found in Cargo.toml"))
+        Err(anyhow!(
+            "Version key not found under [package] in Cargo.toml"
+        ))
     }
 
     pub fn generate_changelog_section(
@@ -259,25 +291,46 @@ impl ReleaseOrchestrator {
             return Err(anyhow!("No version bump required (no new commits found)"));
         }
 
-        // 1. Update Cargo.toml
+        // 1. Update Cargo.toml version ONLY under [package] (atomic write)
         let cargo_toml = workspace.join("Cargo.toml");
         if cargo_toml.exists() {
             let content = fs::read_to_string(&cargo_toml)?;
             let old_ver_line = format!("version = \"{}\"", plan.current_version);
             let new_ver_line = format!("version = \"{}\"", plan.next_version);
-            if content.contains(&old_ver_line) {
-                let updated = content.replacen(&old_ver_line, &new_ver_line, 1);
-                fs::write(&cargo_toml, updated)?;
+            let mut in_package = false;
+            let mut replaced = false;
+            let mut out_lines: Vec<String> = Vec::new();
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('[') {
+                    in_package = trimmed == "[package]";
+                }
+                if in_package && !replaced && trimmed == old_ver_line {
+                    out_lines.push(line.replacen(&old_ver_line, &new_ver_line, 1));
+                    replaced = true;
+                } else {
+                    out_lines.push(line.to_string());
+                }
+            }
+            if replaced {
+                let mut updated = out_lines.join("\n");
+                if content.ends_with('\n') {
+                    updated.push('\n');
+                }
+                crate::security::atomic_write_bytes(&cargo_toml, updated.as_bytes(), None)?;
             }
         }
 
-        // 2. Prepend to CHANGELOG.md
+        // 2. Prepend to CHANGELOG.md (atomic write)
         let changelog_path = workspace.join("CHANGELOG.md");
         let new_content = if changelog_path.exists() {
             let existing = fs::read_to_string(&changelog_path)?;
-            if existing.starts_with("# Changelog") {
-                let rest = existing.trim_start_matches("# Changelog").trim_start();
-                format!("# Changelog\n\n{}\n{}", plan.changelog_section.trim(), rest)
+            if let Some(rest) = existing.strip_prefix("# Changelog") {
+                format!(
+                    "# Changelog\n\n{}\n\n{}",
+                    plan.changelog_section.trim(),
+                    rest.trim_start()
+                )
             } else {
                 format!("{}\n{}", plan.changelog_section, existing)
             }
@@ -285,7 +338,7 @@ impl ReleaseOrchestrator {
             format!("# Changelog\n\nAll notable changes to this project will be documented in this file.\n\nThe format is based on [Keep a Changelog](https://keepachangelog.com/).\n\n{}", plan.changelog_section)
         };
 
-        fs::write(&changelog_path, new_content)?;
+        crate::security::atomic_write_bytes(&changelog_path, new_content.as_bytes(), None)?;
 
         Ok(())
     }
@@ -313,16 +366,11 @@ impl ReleaseOrchestrator {
 }
 
 fn chrono_lite_today() -> String {
-    let output = Command::new("date")
-        .arg("+%Y-%m-%d")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|_| "2026-11-04".to_string());
-    if output.is_empty() {
-        "2026-11-04".to_string()
-    } else {
-        output
-    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    crate::memory::format_utc_from_epoch(secs, true)[..10].to_string()
 }
 
 #[cfg(test)]
@@ -344,6 +392,56 @@ mod tests {
         );
         assert_eq!(c2.commit_type, "fix");
         assert!(c2.is_breaking);
+
+        // Inverted parens `)` before `(` must never panic
+        let c3 =
+            ReleaseOrchestrator::parse_conventional_commit("deadbee", "ci)bot(: update lockfile");
+        assert_eq!(c3.scope, None);
+        assert_eq!(c3.description, "update lockfile");
+    }
+
+    #[test]
+    fn test_release_package_version_scoping_changelog_prefix_and_tag_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        // Put a dependency `version =` BEFORE `[package]` to prove `[package]` scoping
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace.dependencies]\nversion = \"9.9.9\"\n\n[package]\nname = \"demo\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("CHANGELOG.md"),
+            "# Changelog\n\nChanges in previous release\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            ReleaseOrchestrator::read_cargo_version(dir.path()).unwrap(),
+            "0.2.0"
+        );
+
+        let plan = ReleasePlan {
+            current_version: "0.2.0".to_string(),
+            next_version: "0.2.1".to_string(),
+            bump: SemverBump::Patch,
+            commits: vec![],
+            changelog_section: "## [0.2.1] - 2026-12-13\n\n### Fixed\n- fix bug (`abc`)\n"
+                .to_string(),
+        };
+        ReleaseOrchestrator::apply_release(dir.path(), &plan).unwrap();
+
+        let updated_toml = std::fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
+        assert!(updated_toml.contains("version = \"9.9.9\""));
+        assert!(updated_toml.contains("version = \"0.2.1\""));
+
+        let updated_cl = std::fs::read_to_string(dir.path().join("CHANGELOG.md")).unwrap();
+        assert!(updated_cl.contains("Changes in previous release"));
+        assert!(updated_cl.contains("## [0.2.1]"));
+
+        // Flag-like tag must be rejected before invoking git
+        let err =
+            ReleaseOrchestrator::get_commits_since_tag(dir.path(), Some("--all")).unwrap_err();
+        assert!(err.to_string().contains("Invalid git tag"));
     }
 
     #[test]

@@ -28,8 +28,16 @@ pub fn detect_test_command(workspace_dir: &Path) -> (String, Vec<String>) {
     {
         ("pytest".to_string(), vec![])
     } else if workspace_dir.join("package.json").exists() {
-        if Path::new("/usr/bin/bun").exists() || Path::new("/home/rene/.bun/bin/bun").exists() {
-            ("bun".to_string(), vec!["test".to_string()])
+        let bun_bin = if Path::new("/usr/bin/bun").exists() {
+            Some("bun".to_string())
+        } else {
+            dirs::home_dir()
+                .map(|h| h.join(".bun/bin/bun"))
+                .filter(|p| p.exists())
+                .map(|p| p.to_string_lossy().to_string())
+        };
+        if let Some(bun) = bun_bin {
+            (bun, vec!["test".to_string()])
         } else {
             ("npm".to_string(), vec!["test".to_string()])
         }
@@ -52,19 +60,27 @@ pub fn run_project_tests(workspace_dir: &Path) -> WatcherTestResult {
     let mut cmd = Command::new(&program);
     cmd.args(&args).current_dir(workspace_dir);
     crate::security::scrub_sensitive_env(&mut cmd);
-    let output = cmd.output();
+    let output = crate::security::run_command_bounded(cmd, Duration::from_secs(120), 1024 * 1024);
 
     let duration_ms = start.elapsed().as_millis();
 
     match output {
         Ok(out) => {
+            if out.timed_out {
+                return WatcherTestResult {
+                    success: false,
+                    command: full_cmd,
+                    duration_ms,
+                    output: "Test runner timed out after 120s".to_string(),
+                };
+            }
             let combined = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
             WatcherTestResult {
-                success: out.status.success(),
+                success: out.success,
                 command: full_cmd,
                 duration_ms,
                 output: combined.trim().to_string(),
@@ -77,6 +93,19 @@ pub fn run_project_tests(workspace_dir: &Path) -> WatcherTestResult {
             output: format!("Failed to launch test runner '{}': {}", program, e),
         },
     }
+}
+
+/// Checks whether a modified file event should trigger a test run (relative to `workspace_dir`
+/// when provided so workspaces under ancestor directories like `/build/` still trigger).
+pub fn is_relevant_source_event_in_root(path: &Path, workspace_dir: &Path) -> bool {
+    if crate::outline::is_ignored_path_in_root(path, workspace_dir) {
+        return false;
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    matches!(
+        ext,
+        "rs" | "py" | "ts" | "js" | "tsx" | "jsx" | "go" | "c" | "cpp" | "toml" | "json"
+    )
 }
 
 /// Checks whether a modified file event should trigger a test run.
@@ -100,8 +129,11 @@ pub struct OrbitWatcher {
 
 impl OrbitWatcher {
     pub fn new(workspace_dir: &Path) -> Self {
+        let resolved = workspace_dir
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_dir.to_path_buf());
         Self {
-            workspace_dir: workspace_dir.to_path_buf(),
+            workspace_dir: resolved,
             is_running: Arc::new(AtomicBool::new(false)),
             active_run: Arc::new(std::sync::Mutex::new(None)),
             last_exited: Arc::new(tokio::sync::Notify::new()),
@@ -181,10 +213,13 @@ impl OrbitWatcher {
                         event.kind,
                         EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
                     ) {
-                        let should_trigger =
-                            event.paths.iter().any(|p| is_relevant_source_event(p));
+                        let should_trigger = event
+                            .paths
+                            .iter()
+                            .any(|p| is_relevant_source_event_in_root(p, &workspace));
                         if should_trigger {
-                            let _ = tx.blocking_send(());
+                            // Non-blocking try_send coalesces wakeups so watcher.stop() never deadlocks
+                            let _ = tx.try_send(());
                         }
                     }
                 }
@@ -271,7 +306,8 @@ impl OrbitWatcher {
 
     pub fn stop(&self) {
         use crate::security::SafeLock;
-        if let Some(flag) = self.active_run.lock_safe().take() {
+        let mut guard = self.active_run.lock_safe();
+        if let Some(flag) = guard.take() {
             flag.store(false, Ordering::SeqCst);
         }
         self.is_running.store(false, Ordering::SeqCst);
@@ -340,6 +376,18 @@ mod tests {
         assert!(is_relevant_source_event(Path::new("app/test.py")));
         assert!(is_relevant_source_event(Path::new("web/index.ts")));
         assert!(!is_relevant_source_event(Path::new("target/debug/app")));
+        assert!(!is_relevant_source_event(Path::new(
+            "target/debug/build/pkg/out/bindings.rs"
+        )));
+        // Workspace nested under `/build/my_app` must NOT be ignored
+        assert!(is_relevant_source_event_in_root(
+            Path::new("/build/my_app/src/main.rs"),
+            Path::new("/build/my_app")
+        ));
+        assert!(!is_relevant_source_event_in_root(
+            Path::new("/build/my_app/target/debug/gen.rs"),
+            Path::new("/build/my_app")
+        ));
         assert!(!is_relevant_source_event(Path::new(".git/index")));
         assert!(!is_relevant_source_event(Path::new("image.png")));
     }
@@ -358,6 +406,8 @@ mod tests {
         watcher.start_background_loop().unwrap();
         assert!(watcher.is_running.load(Ordering::SeqCst));
         let exited = watcher.last_exited.notified();
+        tokio::pin!(exited);
+        exited.as_mut().enable();
         watcher.stop();
         assert!(!watcher.is_running.load(Ordering::SeqCst));
         // Immediate restart before the stopped OS thread finishes exiting

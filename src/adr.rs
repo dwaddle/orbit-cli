@@ -97,23 +97,17 @@ Chosen option: "Option 1", because...
             next_num, title, date
         );
 
-        fs::write(&path, &content)?;
+        crate::security::atomic_write_bytes(&path, content.as_bytes(), None)?;
         Ok((path, content))
     }
 }
 
 fn chrono_date() -> String {
-    // Standard ISO 8601 YYYY-MM-DD
-    let out = std::process::Command::new("date")
-        .arg("+%Y-%m-%d")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|_| "2026-10-24".to_string());
-    if out.is_empty() {
-        "2026-10-24".to_string()
-    } else {
-        out
-    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    crate::memory::format_utc_from_epoch(secs, true)[..10].to_string()
 }
 
 #[cfg(test)]

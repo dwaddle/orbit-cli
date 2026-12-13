@@ -221,10 +221,7 @@ fn apply_embedded_tools(response: &str, workspace_dir: &Path) -> Result<()> {
                 true,
             )
             .map_err(|e| anyhow::anyhow!("TDD write_file blocked by sandbox: {}", e))?;
-            if let Some(parent) = safe_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&safe_path, content)?;
+            crate::security::atomic_write_bytes(&safe_path, content.as_bytes(), None)?;
             println!(
                 "  [TDD Action] Wrote {} bytes to {}",
                 content.len(),

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::outline::{is_home_or_root, is_ignored_path};
+use crate::outline::is_home_or_root;
 
 #[derive(Debug, Clone)]
 pub struct IndexedLine {
@@ -261,7 +261,7 @@ fn collect_index_files(
             break;
         }
         let path = entry.path();
-        if is_ignored_path(&path) {
+        if crate::outline::is_ignored_path_in_root(&path, base_dir) {
             continue;
         }
 

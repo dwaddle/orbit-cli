@@ -22,8 +22,12 @@ pub fn build_verify_scope_key(
     args: &[String],
     file_path: Option<&Path>,
 ) -> String {
-    let is_workspace_wide = matches!(program, "cargo" | "go" | "bun")
-        || (program == "npx" && args.first().map(String::as_str) == Some("tsc"));
+    let prog_name = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program);
+    let is_workspace_wide = matches!(prog_name, "cargo" | "go" | "bun")
+        || (prog_name == "npx" && args.iter().any(|a| a == "tsc"));
     if is_workspace_wide {
         format!("workspace:{}:{}", root_dir.display(), program)
     } else {
@@ -34,13 +38,31 @@ pub fn build_verify_scope_key(
     }
 }
 
-/// Finds the project root directory starting from `start_dir` and walking upward.
-pub fn find_project_root(start_dir: &Path) -> Option<(PathBuf, String, Vec<String>)> {
+/// Finds the project root directory starting from `start_dir` and walking upward,
+/// bounded so it never escapes `boundary_dir` (if provided).
+pub fn find_project_root_within(
+    start_dir: &Path,
+    boundary_dir: Option<&Path>,
+) -> Option<(PathBuf, String, Vec<String>)> {
     let mut current = if start_dir.is_file() {
-        start_dir.parent()?.to_path_buf()
+        let p = start_dir.parent()?;
+        if p.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            p.to_path_buf()
+        }
+    } else if start_dir.as_os_str().is_empty() {
+        PathBuf::from(".")
     } else {
         start_dir.to_path_buf()
     };
+    // Walk up to the deepest existing ancestor so canonicalization works on not-yet-created paths
+    while !current.exists() {
+        if !current.pop() {
+            return None;
+        }
+    }
+    let stop_at = boundary_dir.map(|b| b.canonicalize().unwrap_or_else(|_| b.to_path_buf()));
 
     loop {
         if current.join("Cargo.toml").exists() {
@@ -51,16 +73,27 @@ pub fn find_project_root(start_dir: &Path) -> Option<(PathBuf, String, Vec<Strin
             ));
         }
         if current.join("tsconfig.json").exists() {
-            let bun_installed = Path::new("/usr/bin/bun").exists()
-                || std::env::var("HOME")
-                    .map(|h| PathBuf::from(h).join(".bun/bin/bun").exists())
-                    .unwrap_or(false);
-            let runner = if bun_installed {
-                ("bun".to_string(), vec!["check".to_string()])
+            let bun_bin = if Path::new("/usr/bin/bun").exists() {
+                Some("bun".to_string())
+            } else {
+                dirs::home_dir()
+                    .map(|h| h.join(".bun/bin/bun"))
+                    .filter(|p| p.exists())
+                    .map(|p| p.to_string_lossy().to_string())
+            };
+            let runner = if let Some(bun) = bun_bin {
+                (
+                    bun,
+                    vec!["x".to_string(), "tsc".to_string(), "--noEmit".to_string()],
+                )
             } else {
                 (
                     "npx".to_string(),
-                    vec!["tsc".to_string(), "--noEmit".to_string()],
+                    vec![
+                        "--no-install".to_string(),
+                        "tsc".to_string(),
+                        "--noEmit".to_string(),
+                    ],
                 )
             };
             return Some((current, runner.0, runner.1));
@@ -80,12 +113,24 @@ pub fn find_project_root(start_dir: &Path) -> Option<(PathBuf, String, Vec<Strin
             ));
         }
 
+        if let Some(ref stop) = stop_at {
+            let cur_canon = current.canonicalize().unwrap_or_else(|_| current.clone());
+            if &cur_canon == stop || !cur_canon.starts_with(stop) {
+                break;
+            }
+        }
+
         if !current.pop() {
             break;
         }
     }
 
     None
+}
+
+/// Finds the project root directory starting from `start_dir` and walking upward.
+pub fn find_project_root(start_dir: &Path) -> Option<(PathBuf, String, Vec<String>)> {
+    find_project_root_within(start_dir, None)
 }
 
 /// Detects the fastest compile/type-check command for the workspace.
@@ -95,7 +140,27 @@ pub fn detect_compile_command(workspace_dir: &Path) -> Option<(PathBuf, String, 
 
 /// Executes the detected compile check command and extracts compiler diagnostics.
 pub fn run_compile_check(workspace_dir: &Path, file_path: Option<&Path>) -> CompileResult {
-    let target = if let Some(fp) = file_path {
+    let ws_abs = workspace_dir.canonicalize().unwrap_or_else(|_| {
+        if workspace_dir.is_relative() {
+            std::env::current_dir()
+                .map(|c| c.join(workspace_dir))
+                .unwrap_or_else(|_| workspace_dir.to_path_buf())
+        } else {
+            workspace_dir.to_path_buf()
+        }
+    });
+    let abs_fp_buf = file_path.map(|fp| {
+        if fp.is_relative() {
+            ws_abs.join(fp)
+        } else {
+            fp.to_path_buf()
+        }
+    });
+    let target = if let Some(fp) = abs_fp_buf.as_deref() {
+        let fp_parent = fp
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&ws_abs);
         // Known non-code document formats skip compile checks
         if let Some(ext) = fp.extension().and_then(|s| s.to_str()) {
             match ext.to_ascii_lowercase().as_str() {
@@ -111,32 +176,46 @@ pub fn run_compile_check(workspace_dir: &Path, file_path: Option<&Path>) -> Comp
                     };
                 }
                 "py" => {
-                    if let Some(cmd) = find_project_root(fp) {
-                        Some(cmd)
-                    } else {
-                        Some((
-                            fp.parent().unwrap_or(workspace_dir).to_path_buf(),
-                            "python3".to_string(),
-                            vec![
-                                "-m".to_string(),
-                                "py_compile".to_string(),
-                                fp.to_string_lossy().to_string(),
-                            ],
-                        ))
-                    }
+                    let root = find_project_root_within(fp, Some(&ws_abs))
+                        .map(|(r, _, _)| r)
+                        .unwrap_or_else(|| fp_parent.to_path_buf());
+                    Some((
+                        root,
+                        "python3".to_string(),
+                        vec![
+                            "-m".to_string(),
+                            "py_compile".to_string(),
+                            "--".to_string(),
+                            fp.to_string_lossy().to_string(),
+                        ],
+                    ))
                 }
                 "sh" | "bash" => Some((
-                    fp.parent().unwrap_or(workspace_dir).to_path_buf(),
+                    fp_parent.to_path_buf(),
                     "bash".to_string(),
-                    vec!["-n".to_string(), fp.to_string_lossy().to_string()],
+                    vec![
+                        "-n".to_string(),
+                        "--".to_string(),
+                        fp.to_string_lossy().to_string(),
+                    ],
                 )),
-                _ => find_project_root(fp).or_else(|| find_project_root(workspace_dir)),
+                _ => find_project_root_within(fp, Some(&ws_abs))
+                    .or_else(|| find_project_root_within(&ws_abs, Some(&ws_abs)))
+                    .filter(|(_, prog, args)| {
+                        !(prog == "python3" && args.as_slice() == ["-m", "py_compile"])
+                    }),
             }
         } else {
-            find_project_root(fp).or_else(|| find_project_root(workspace_dir))
+            find_project_root_within(fp, Some(&ws_abs))
+                .or_else(|| find_project_root_within(&ws_abs, Some(&ws_abs)))
+                .filter(|(_, prog, args)| {
+                    !(prog == "python3" && args.as_slice() == ["-m", "py_compile"])
+                })
         }
     } else {
-        find_project_root(workspace_dir)
+        find_project_root_within(&ws_abs, Some(&ws_abs)).filter(|(_, prog, args)| {
+            !(prog == "python3" && args.as_slice() == ["-m", "py_compile"])
+        })
     };
 
     let (root_dir, program, args) = match target {
@@ -154,24 +233,39 @@ pub fn run_compile_check(workspace_dir: &Path, file_path: Option<&Path>) -> Comp
     };
 
     let full_cmd = format!("{} {}", program, args.join(" "));
-    let scope_key = build_verify_scope_key(&root_dir, &program, &args, file_path);
+    let normalized_scope_fp = abs_fp_buf
+        .as_deref()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+    let scope_key =
+        build_verify_scope_key(&root_dir, &program, &args, normalized_scope_fp.as_deref());
     let start = Instant::now();
 
     let mut cmd = Command::new(&program);
     cmd.args(&args).current_dir(&root_dir);
     crate::security::scrub_sensitive_env(&mut cmd);
-    let output = cmd.output();
+    let output =
+        crate::security::run_command_bounded(cmd, std::time::Duration::from_secs(60), 512 * 1024);
 
     let duration_ms = start.elapsed().as_millis();
 
     match output {
         Ok(out) => {
+            if out.timed_out {
+                return CompileResult {
+                    success: false,
+                    command: full_cmd,
+                    scope_key,
+                    duration_ms,
+                    output: "Compile guard timed out after 60s".to_string(),
+                    error_lines: vec!["Compile guard timed out after 60s".to_string()],
+                };
+            }
             let combined = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
-            let success = out.status.success();
+            let success = out.success;
             let mut error_lines = Vec::new();
 
             for line in combined.lines() {
@@ -397,9 +491,14 @@ mod tests {
         let frontend_scope = build_verify_scope_key(
             Path::new("/repo/frontend"),
             "npx",
-            &["tsc".to_string(), "--noEmit".to_string()],
-            None,
+            &[
+                "--no-install".to_string(),
+                "tsc".to_string(),
+                "--noEmit".to_string(),
+            ],
+            Some(Path::new("/repo/frontend/src/a.ts")),
         );
+        assert_eq!(frontend_scope, "workspace:/repo/frontend:npx");
         monorepo.record_result(&backend_scope, false);
         monorepo.record_result(&frontend_scope, true);
         assert_eq!(monorepo.finalize(), BatchVerifyOutcome::Failed);
@@ -475,5 +574,70 @@ mod tests {
         let b = format_compile_banner(&res);
         assert!(b.contains("COMPILE GUARD FAILED"));
         assert!(b.contains("cannot find value `x`"));
+    }
+
+    #[test]
+    fn test_python_pyproject_compile_guard_includes_target_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[project]\nname='demo'\n",
+        )
+        .unwrap();
+        let py_file = dir.path().join("main.py");
+        std::fs::write(&py_file, "x = 1 + 2\n").unwrap();
+
+        let res = run_compile_check(dir.path(), Some(&py_file));
+        assert!(
+            res.command.contains("main.py"),
+            "Expected py_compile command to include file path, got: {}",
+            res.command
+        );
+        // When python3 is installed, valid syntax must pass instead of exiting 2 on missing arg
+        if Command::new("python3").arg("--version").output().is_ok() {
+            assert!(
+                res.success,
+                "Expected py_compile to pass, got: {}",
+                res.output
+            );
+        }
+
+        // Non-.py and extensionless files in a pyproject.toml repo must NOT run bare `python3 -m py_compile`
+        let dockerfile = dir.path().join("Dockerfile");
+        std::fs::write(&dockerfile, "FROM scratch\n").unwrap();
+        let df_res = run_compile_check(dir.path(), Some(&dockerfile));
+        assert!(df_res.success);
+        assert_eq!(df_res.command, "none");
+
+        let sql_file = dir.path().join("schema.sql");
+        std::fs::write(&sql_file, "SELECT 1;\n").unwrap();
+        let sql_res = run_compile_check(dir.path(), Some(&sql_file));
+        assert!(sql_res.success);
+        assert_eq!(sql_res.command, "none");
+
+        // Relative `.py` path must resolve against `workspace_dir` without ENOENT
+        let rel_res = run_compile_check(dir.path(), Some(Path::new("main.py")));
+        assert!(rel_res.command.contains("main.py"));
+        if Command::new("python3").arg("--version").output().is_ok() {
+            assert!(rel_res.success);
+        }
+
+        // Boundary containment: parent Cargo.toml outside boundary_dir must NOT be picked up
+        let outer = tempfile::tempdir().unwrap();
+        std::fs::write(outer.path().join("Cargo.toml"), "[package]\nname='outer'\n").unwrap();
+        let inner = outer.path().join("isolated_ws");
+        std::fs::create_dir_all(&inner).unwrap();
+        assert!(find_project_root_within(&inner, Some(&inner)).is_none());
+
+        // Relative `.sh` path in a nested subdir must resolve cleanly without doubled subdir ENOENT
+        let scripts_dir = dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        std::fs::write(scripts_dir.join("check.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        let sh_res = run_compile_check(dir.path(), Some(Path::new("scripts/check.sh")));
+        assert!(
+            sh_res.success,
+            "Expected bash -n on relative scripts/check.sh to pass, got: {} ({})",
+            sh_res.command, sh_res.output
+        );
     }
 }

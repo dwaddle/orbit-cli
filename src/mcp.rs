@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -31,13 +30,18 @@ pub struct McpTool {
     pub input_schema: serde_json::Value,
 }
 
+struct McpRpcState {
+    stdin: tokio::process::ChildStdin,
+    reader: BufReader<tokio::process::ChildStdout>,
+    next_id: u64,
+    line_buf: Vec<u8>,
+}
+
 pub struct McpClient {
     pub server_name: String,
     #[allow(dead_code)]
     child: Child,
-    stdin: Arc<Mutex<tokio::process::ChildStdin>>,
-    reader: Arc<Mutex<BufReader<tokio::process::ChildStdout>>>,
-    request_id: Mutex<u64>,
+    rpc: Arc<Mutex<McpRpcState>>,
 }
 
 impl McpClient {
@@ -61,24 +65,25 @@ impl McpClient {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn MCP server '{}'", server_name))?;
-        let stdin = Arc::new(Mutex::new(
-            child
-                .stdin
-                .take()
-                .context("Failed to open stdin for MCP server")?,
-        ));
+        let stdin = child
+            .stdin
+            .take()
+            .context("Failed to open stdin for MCP server")?;
         let stdout = child
             .stdout
             .take()
             .context("Failed to open stdout for MCP server")?;
-        let reader = Arc::new(Mutex::new(BufReader::new(stdout)));
+        let rpc = Arc::new(Mutex::new(McpRpcState {
+            stdin,
+            reader: BufReader::new(stdout),
+            next_id: 1,
+            line_buf: Vec::new(),
+        }));
 
         let client = Self {
             server_name: server_name.to_string(),
             child,
-            stdin,
-            reader,
-            request_id: Mutex::new(1),
+            rpc,
         };
 
         client.initialize().await?;
@@ -90,9 +95,11 @@ impl McpClient {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let mut id_guard = self.request_id.lock().await;
-        let id = *id_guard;
-        *id_guard += 1;
+        // Hold a single RPC mutex across write + response read so concurrent callers
+        // cannot steal each other's responses and partial lines stay in `state.line_buf`.
+        let mut state = self.rpc.lock().await;
+        let id = state.next_id;
+        state.next_id += 1;
 
         let req = json!({
             "jsonrpc": "2.0",
@@ -102,13 +109,10 @@ impl McpClient {
         });
 
         let line = format!("{}\n", serde_json::to_string(&req)?);
-        let mut stdin_guard = self.stdin.lock().await;
-        stdin_guard.write_all(line.as_bytes()).await?;
-        stdin_guard.flush().await?;
-        drop(stdin_guard);
+        state.stdin.write_all(line.as_bytes()).await?;
+        state.stdin.flush().await?;
 
         const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
-        let mut reader_guard = self.reader.lock().await;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -120,12 +124,13 @@ impl McpClient {
                     self.server_name
                 ));
             }
-            let mut raw_buf = Vec::new();
+            let max_rem = (MAX_MCP_LINE_BYTES + 1).saturating_sub(state.line_buf.len());
+            let McpRpcState {
+                reader, line_buf, ..
+            } = &mut *state;
             let n = tokio::time::timeout(
                 remaining,
-                (&mut *reader_guard)
-                    .take((MAX_MCP_LINE_BYTES + 1) as u64)
-                    .read_until(b'\n', &mut raw_buf),
+                reader.take(max_rem as u64).read_until(b'\n', line_buf),
             )
             .await
             .map_err(|_| {
@@ -144,13 +149,18 @@ impl McpClient {
                     id
                 ));
             }
-            if raw_buf.len() > MAX_MCP_LINE_BYTES {
+            if line_buf.len() > MAX_MCP_LINE_BYTES {
+                line_buf.clear();
                 return Err(anyhow::anyhow!(
                     "MCP server '{}' response line exceeded {} byte limit",
                     self.server_name,
                     MAX_MCP_LINE_BYTES
                 ));
             }
+            if !line_buf.ends_with(b"\n") {
+                continue;
+            }
+            let raw_buf = std::mem::take(line_buf);
             let resp_line = String::from_utf8_lossy(&raw_buf);
             let trimmed = resp_line.trim();
             if trimmed.is_empty() {
@@ -160,8 +170,14 @@ impl McpClient {
                 Ok(v) => v,
                 Err(_) => continue, // Skip non-JSON log noise on stdout
             };
-            // Skip server notifications or responses for other request IDs
-            if resp.get("id").and_then(|v| v.as_u64()) != Some(id) {
+            // Surface protocol-level JSON-RPC errors where id is null
+            if resp.get("id").is_some_and(|v| v.is_null()) {
+                if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
+                    return Err(anyhow::anyhow!("MCP Protocol Error: {}", err));
+                }
+            }
+            // Skip server notifications, server-to-client requests, or responses for other request IDs
+            if resp.get("method").is_some() || resp.get("id").and_then(|v| v.as_u64()) != Some(id) {
                 continue;
             }
             if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
@@ -186,9 +202,9 @@ impl McpClient {
             "method": "notifications/initialized"
         });
         let line = format!("{}\n", serde_json::to_string(&notif)?);
-        let mut stdin_guard = self.stdin.lock().await;
-        stdin_guard.write_all(line.as_bytes()).await?;
-        stdin_guard.flush().await?;
+        let mut state = self.rpc.lock().await;
+        state.stdin.write_all(line.as_bytes()).await?;
+        state.stdin.flush().await?;
         Ok(())
     }
 
@@ -252,7 +268,7 @@ impl McpClient {
 
 pub fn load_mcp_config() -> Option<McpConfig> {
     let config_dir = dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("~/.config"))
+        .or_else(|| dirs::home_dir().map(|h| h.join(".config")))?
         .join("openrouter");
     let mcp_path = config_dir.join("mcp.json");
     if mcp_path.exists() {

@@ -50,7 +50,7 @@ pub fn parse_patch_blocks(raw: &str) -> Result<(Option<String>, Vec<PatchBlock>)
             continue;
         }
 
-        if (trimmed == "=======" || trimmed == "======") && in_search {
+        if trimmed == "=======" && in_search {
             in_search = false;
             in_replace = true;
             continue;
@@ -253,7 +253,7 @@ pub fn apply_patch_to_file_with_mode(
     let original = fs::read_to_string(&p)?;
     let updated = apply_patch_blocks_to_content(&original, &blocks)?;
 
-    fs::write(&p, &updated)?;
+    crate::security::atomic_write_bytes(&p, updated.as_bytes(), None)?;
 
     Ok(PatchResult {
         path: p.display().to_string(),
@@ -370,5 +370,14 @@ let x = 42;
 
         let patched = apply_patch_blocks_to_content(original, &blocks).unwrap();
         assert_eq!(patched, "let a = 10;\r\nlet b = 20;\r\nlet c = 3;\r\n");
+    }
+
+    #[test]
+    fn test_six_equals_inside_search_block_is_not_treated_as_divider() {
+        let payload = "<<<<<<< SEARCH\nTitle\n======\nOld body\n=======\nTitle\n======\nNew body\n>>>>>>> REPLACE\n";
+        let (_, blocks) = parse_patch_blocks(payload).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].search, "Title\n======\nOld body");
+        assert_eq!(blocks[0].replace, "Title\n======\nNew body");
     }
 }

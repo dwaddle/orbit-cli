@@ -81,9 +81,78 @@ pub fn generate_unified_diff(original: &str, modified: &str, file_name: &str) ->
     diff
 }
 
-pub fn prompt_diff_approval(diff: &str, file_name: &str) -> Result<bool> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffApproval {
+    Approved,
+    Rejected,
+    Edited(String),
+}
+
+fn run_editor_on_proposed_content(
+    editor_str: &str,
+    file_name: &str,
+    proposed_content: &str,
+) -> Result<DiffApproval> {
+    let parts: Vec<&str> = editor_str.split_whitespace().collect();
+    let (bin, args) = parts
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("Empty editor command"))?;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "orbit_diff_edit_{}_{}.tmp",
+        std::process::id(),
+        nanos
+    ));
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    crate::security::atomic_write_bytes(&tmp_path, proposed_content.as_bytes(), Some(0o600))?;
+    let _tmp_guard = TempFileGuard(tmp_path.clone());
+
+    println!(
+        "Opening proposed content for {} with {}...",
+        file_name, editor_str
+    );
+    let status = Command::new(bin)
+        .args(args)
+        .arg("--")
+        .arg(&tmp_path)
+        .status();
+    match status {
+        Ok(st) if st.success() => std::fs::read_to_string(&tmp_path)
+            .map(DiffApproval::Edited)
+            .map_err(anyhow::Error::from),
+        Ok(_) => {
+            println!(
+                "{}",
+                "❌ Editor exited with error; modification rejected.".yellow()
+            );
+            Ok(DiffApproval::Rejected)
+        }
+        Err(e) => Err(anyhow::anyhow!(
+            "Failed to spawn editor '{}': {}",
+            editor_str,
+            e
+        )),
+    }
+}
+
+/// Interactive diff approval prompt that preserves user `$EDITOR` modifications
+/// by editing `proposed_content` in a temporary buffer instead of overwriting them.
+pub fn prompt_diff_approval_with_content(
+    diff: &str,
+    file_name: &str,
+    proposed_content: &str,
+) -> Result<DiffApproval> {
     if diff.trim().is_empty() {
-        return Ok(true);
+        return Ok(DiffApproval::Approved);
     }
 
     println!(
@@ -103,32 +172,13 @@ pub fn prompt_diff_approval(diff: &str, file_name: &str) -> Result<bool> {
     let ans = response.trim().to_lowercase();
 
     if ans == "y" || ans == "yes" {
-        Ok(true)
+        Ok(DiffApproval::Approved)
     } else if ans == "e" || ans == "edit" {
         let editor_str = crate::editor::ExternalEditor::get_editor_command();
-        let parts: Vec<&str> = editor_str.split_whitespace().collect();
-        let (bin, args) = parts
-            .split_first()
-            .ok_or_else(|| anyhow::anyhow!("Empty editor command"))?;
-        println!("Opening {} with {}...", file_name, editor_str);
-        let status = Command::new(bin)
-            .args(args)
-            .arg("--")
-            .arg(file_name)
-            .status()
-            .map_err(|e| anyhow::anyhow!("Failed to spawn editor '{}': {}", editor_str, e))?;
-        if status.success() {
-            Ok(true)
-        } else {
-            println!(
-                "{}",
-                "❌ Editor exited with error; modification rejected.".yellow()
-            );
-            Ok(false)
-        }
+        run_editor_on_proposed_content(&editor_str, file_name, proposed_content)
     } else {
         println!("{}", "❌ Modification rejected by user.".yellow());
-        Ok(false)
+        Ok(DiffApproval::Rejected)
     }
 }
 
@@ -153,5 +203,40 @@ pub mod tests {
         assert!(diff.contains("+++ b/src/main.rs"));
         assert!(diff.contains("-    println!(\"hello\");"));
         assert!(diff.contains("+    println!(\"world\");"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_diff_approval_editor_preserves_edited_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_editor = dir.path().join("fake_editor.sh");
+        // Ignore `--` and append a user edit to the temp file argument
+        std::fs::write(
+            &fake_editor,
+            "#!/bin/sh\nshift\nprintf 'edited_by_user\\n' > \"$1\"\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = run_editor_on_proposed_content(
+            fake_editor.to_str().unwrap(),
+            "demo.rs",
+            "proposed_by_llm\n",
+        )
+        .unwrap();
+        assert_eq!(res, DiffApproval::Edited("edited_by_user\n".to_string()));
+
+        // Non-zero editor exit must reject cleanly
+        let failing_editor = dir.path().join("fail_editor.sh");
+        std::fs::write(&failing_editor, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&failing_editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rejected = run_editor_on_proposed_content(
+            failing_editor.to_str().unwrap(),
+            "demo.rs",
+            "proposed_by_llm\n",
+        )
+        .unwrap();
+        assert_eq!(rejected, DiffApproval::Rejected);
     }
 }

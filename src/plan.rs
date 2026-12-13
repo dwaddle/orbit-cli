@@ -66,34 +66,34 @@ impl PlanGenerator {
             goal
         );
 
-        fs::write(&path, &content)?;
+        crate::security::atomic_write_bytes(&path, content.as_bytes(), None)?;
         Ok((path, content))
     }
 }
 
 fn chrono_timestamp_slug() -> String {
-    let out = std::process::Command::new("date")
-        .arg("+%Y%m%d-%H%M%S")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|_| "20261024-080000".to_string());
-    if out.is_empty() {
-        "20261024-080000".to_string()
-    } else {
-        out
-    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let iso = crate::memory::format_utc_from_epoch(secs, true); // YYYY-MM-DDTHH:MM:SSZ
+    format!(
+        "{}{}{}-{}{}{}",
+        &iso[0..4],
+        &iso[5..7],
+        &iso[8..10],
+        &iso[11..13],
+        &iso[14..16],
+        &iso[17..19]
+    )
 }
 
 fn chrono_human_date() -> String {
-    let out = std::process::Command::new("date")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|_| "Sat Oct 24 2026".to_string());
-    if out.is_empty() {
-        "Sat Oct 24 2026".to_string()
-    } else {
-        out
-    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format!("{} UTC", crate::memory::format_utc_from_epoch(secs, false))
 }
 
 #[cfg(test)]

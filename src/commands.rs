@@ -489,18 +489,18 @@ pub async fn handle_slash_command(
                     if parts.len() < 4 {
                         println!("Usage: /lsp hover <file> <line> <col>");
                     } else {
-                        let file = parts[1];
+                        let ws = state.workspace_dir.clone();
+                        let file = PathBuf::from(parts[1]);
                         let line = parts[2].parse().unwrap_or(1);
                         let col = parts[3].parse().unwrap_or(1);
-                        match lsp::execute_lsp_query(
-                            &state.workspace_dir,
-                            Path::new(file),
-                            line,
-                            col,
-                            "hover",
-                        ) {
-                            Ok(res) => println!("{}", res),
-                            Err(e) => println!("LSP Hover Error: {}", e),
+                        match tokio::task::spawn_blocking(move || {
+                            lsp::execute_lsp_query(&ws, &file, line, col, "hover")
+                        })
+                        .await
+                        {
+                            Ok(Ok(res)) => println!("{}", res),
+                            Ok(Err(e)) => println!("LSP Hover Error: {}", e),
+                            Err(e) => println!("LSP Hover Task Error: {}", e),
                         }
                     }
                 }
@@ -508,18 +508,18 @@ pub async fn handle_slash_command(
                     if parts.len() < 4 {
                         println!("Usage: /lsp def <file> <line> <col>");
                     } else {
-                        let file = parts[1];
+                        let ws = state.workspace_dir.clone();
+                        let file = PathBuf::from(parts[1]);
                         let line = parts[2].parse().unwrap_or(1);
                         let col = parts[3].parse().unwrap_or(1);
-                        match lsp::execute_lsp_query(
-                            &state.workspace_dir,
-                            Path::new(file),
-                            line,
-                            col,
-                            "definition",
-                        ) {
-                            Ok(res) => println!("{}", res),
-                            Err(e) => println!("LSP Definition Error: {}", e),
+                        match tokio::task::spawn_blocking(move || {
+                            lsp::execute_lsp_query(&ws, &file, line, col, "definition")
+                        })
+                        .await
+                        {
+                            Ok(Ok(res)) => println!("{}", res),
+                            Ok(Err(e)) => println!("LSP Definition Error: {}", e),
+                            Err(e) => println!("LSP Definition Task Error: {}", e),
                         }
                     }
                 }
@@ -527,16 +527,16 @@ pub async fn handle_slash_command(
                     if parts.len() < 2 {
                         println!("Usage: /lsp symbols <file>");
                     } else {
-                        let file = parts[1];
-                        match lsp::execute_lsp_query(
-                            &state.workspace_dir,
-                            Path::new(file),
-                            1,
-                            1,
-                            "symbols",
-                        ) {
-                            Ok(res) => println!("{}", res),
-                            Err(e) => println!("LSP Symbols Error: {}", e),
+                        let ws = state.workspace_dir.clone();
+                        let file = PathBuf::from(parts[1]);
+                        match tokio::task::spawn_blocking(move || {
+                            lsp::execute_lsp_query(&ws, &file, 1, 1, "symbols")
+                        })
+                        .await
+                        {
+                            Ok(Ok(res)) => println!("{}", res),
+                            Ok(Err(e)) => println!("LSP Symbols Error: {}", e),
+                            Err(e) => println!("LSP Symbols Task Error: {}", e),
                         }
                     }
                 }

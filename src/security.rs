@@ -490,6 +490,86 @@ pub fn scrub_sensitive_env(cmd: &mut std::process::Command) {
     }
 }
 
+/// Atomically writes `bytes` to `path` via a unique temp file in the same directory
+/// (`create_new(true)` + `write_all` + `sync_all` + `fs::rename`), preventing partial
+/// writes or `O_TRUNC` corruption under `ENOSPC` / `EROFS` / concurrent writers.
+pub fn atomic_write_bytes(
+    path: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let file_stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("orbit");
+    // Keep prefix short so tmp filename stays well under NAME_MAX (255 bytes)
+    let prefix = truncate_utf8(file_stem, 64);
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".{}.{}.{}.{}.tmp",
+        prefix,
+        std::process::id(),
+        seq,
+        nanos
+    ));
+
+    struct TmpGuard(Option<PathBuf>);
+    impl Drop for TmpGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let mut guard = TmpGuard(Some(tmp_path.clone()));
+
+    #[cfg(unix)]
+    let effective_mode = unix_mode.or_else(|| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink())
+            .map(|m| m.permissions().mode() & 0o7777)
+    });
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(mode) = effective_mode {
+            opts.mode(mode);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = unix_mode;
+
+    let mut file = opts.open(&tmp_path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    #[cfg(unix)]
+    if let Some(mode) = effective_mode {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(mode))?;
+    }
+
+    std::fs::rename(&tmp_path, path)?;
+    guard.0 = None;
+    Ok(())
+}
+
 /// Result of executing a child process with timeout, null stdin, and bounded output draining.
 #[derive(Debug, Clone)]
 pub struct BoundedCommandOutput {
@@ -1051,5 +1131,40 @@ mod tests {
         assert!(z_out.success);
         assert!(z_out.stdout.is_empty());
         assert!(z_out.stdout_truncated);
+    }
+
+    #[test]
+    fn test_atomic_write_bytes_creates_overwrites_and_cleans_tmp() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("nested").join("config.json");
+        atomic_write_bytes(&target, b"{\"v\":1}", Some(0o600)).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"v\":1}");
+
+        atomic_write_bytes(&target, b"{\"v\":2}", Some(0o600)).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"v\":2}");
+
+        // No leftover .tmp files in parent directory
+        let leftovers: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        // Preserves existing executable (0o755) and private (0o600) permissions when unix_mode is None
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.path().join("run.sh");
+            std::fs::write(&script, "#!/bin/sh\necho 1\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            atomic_write_bytes(&script, b"#!/bin/sh\necho 2\n", None).unwrap();
+            let mode = std::fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+
+            atomic_write_bytes(&target, b"{\"v\":3}", None).unwrap();
+            let cfg_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(cfg_mode, 0o600);
+        }
     }
 }

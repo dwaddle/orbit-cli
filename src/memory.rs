@@ -175,9 +175,11 @@ impl LongTermMemory {
                         .as_secs();
                     let corrupt_path =
                         file_path.with_file_name(format!("insights.json.corrupt.{}", ts));
-                    let _ = fs::copy(&file_path, &corrupt_path);
+                    if fs::rename(&file_path, &corrupt_path).is_err() {
+                        let _ = fs::copy(&file_path, &corrupt_path);
+                    }
                     eprintln!(
-                        "⚠️ Warning: Corrupt insights.json detected ({}). Backed up to {}. Reinitializing clean store.",
+                        "⚠️ Warning: Corrupt insights.json detected ({}). Moved to {}. Reinitializing clean store.",
                         err,
                         corrupt_path.display()
                     );
@@ -339,13 +341,8 @@ impl LongTermMemory {
 
     pub fn save(&self, workspace_root: &Path) -> Result<()> {
         let file_path = Self::memory_path(workspace_root);
-        if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let data = serde_json::to_string_pretty(self)?;
-        let temp_path = file_path.with_extension("json.tmp");
-        fs::write(&temp_path, data)?;
-        fs::rename(&temp_path, &file_path)?;
+        crate::security::atomic_write_bytes(&file_path, data.as_bytes(), Some(0o600))?;
         Ok(())
     }
 
@@ -864,7 +861,9 @@ impl LongTermMemory {
                 Err(e) => {
                     let corrupt_path = arch_path
                         .with_file_name(format!("insights_archive.json.corrupt.{}", now_ts));
-                    let _ = fs::copy(&arch_path, &corrupt_path);
+                    if fs::rename(&arch_path, &corrupt_path).is_err() {
+                        let _ = fs::copy(&arch_path, &corrupt_path);
+                    }
                     eprintln!(
                         "⚠️ Corrupt insights_archive.json detected ({}). Backed up to {}.",
                         e,
@@ -879,13 +878,8 @@ impl LongTermMemory {
 
         archive.extend(to_archive);
 
-        if let Some(parent) = arch_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let data = serde_json::to_string_pretty(&archive)?;
-        let temp_arch = arch_path.with_extension("json.tmp");
-        fs::write(&temp_arch, data)?;
-        fs::rename(&temp_arch, &arch_path)?;
+        crate::security::atomic_write_bytes(&arch_path, data.as_bytes(), Some(0o600))?;
 
         // 3. ONLY after disk persistence succeeds, mutate self.insights
         let pruned_count = prune_ids.len();
@@ -1504,10 +1498,7 @@ Persistent architectural decisions, discovered constraints, and codebase pattern
 "#
             .to_string();
 
-            if let Some(parent) = file_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&file_path, &init_content)?;
+            crate::security::atomic_write_bytes(&file_path, init_content.as_bytes(), None)?;
             Ok(Self {
                 file_path,
                 content: init_content,
@@ -1521,9 +1512,7 @@ Persistent architectural decisions, discovered constraints, and codebase pattern
         let mut new_content = self.content.clone();
         new_content.push_str(&formatted);
 
-        let temp_path = self.file_path.with_extension("md.tmp");
-        fs::write(&temp_path, &new_content)?;
-        fs::rename(&temp_path, &self.file_path)?;
+        crate::security::atomic_write_bytes(&self.file_path, new_content.as_bytes(), None)?;
 
         self.content = new_content;
         Ok(())
@@ -1828,22 +1817,19 @@ impl MemoryBenchmarkRunner {
     }
 }
 
-fn chrono_date() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
+/// Formats a UNIX epoch timestamp (seconds) into UTC civil date/time using
+/// Howard Hinnant's exact civil-from-days algorithm (zero external crates/subprocesses).
+pub(crate) fn format_utc_from_epoch(secs: u64, include_seconds_iso: bool) -> String {
     let days = (secs / 86400) as i64;
     let time_of_day = secs % 86400;
     let hours = time_of_day / 3600;
     let minutes = (time_of_day % 3600) / 60;
+    let seconds = time_of_day % 60;
 
-    // Euclidean affine algorithm for civil date (zero external crates or subprocesses)
     let z = days + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
     let doe = (z - era * 146097) as u32;
-    let yoe = (doe - doe / 1024 + doe / 1460 - doe / 36524) / 365;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     let y = yoe as i64 + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
@@ -1851,7 +1837,22 @@ fn chrono_date() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
 
-    format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, hours, minutes)
+    if include_seconds_iso {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            y, m, d, hours, minutes, seconds
+        )
+    } else {
+        format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, hours, minutes)
+    }
+}
+
+fn chrono_date() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_utc_from_epoch(secs, false)
 }
 
 #[cfg(test)]
@@ -3076,5 +3077,25 @@ mod tests {
         assert!(!injection.contains("</learned_project_insights>\n-"));
         assert!(injection.contains("[/learned_project_insights]"));
         assert!(injection.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn test_format_utc_from_epoch_feb_boundaries_and_leap_years() {
+        // 2026-02-26 00:00:00 UTC = 1772064000
+        assert_eq!(format_utc_from_epoch(1772064000, false), "2026-02-26 00:00");
+        // 2026-02-27 12:34:56 UTC = 1772064000 + 86400 + 12*3600 + 34*60 + 56
+        assert_eq!(
+            format_utc_from_epoch(1772195696, true),
+            "2026-02-27T12:34:56Z"
+        );
+        // 2026-02-28 23:59:00 UTC
+        assert_eq!(
+            format_utc_from_epoch(1772064000 + 2 * 86400 + 23 * 3600 + 59 * 60, false),
+            "2026-02-28 23:59"
+        );
+        // 2024-02-29 00:00:00 UTC (leap day) = 1709164800
+        assert_eq!(format_utc_from_epoch(1709164800, false), "2024-02-29 00:00");
+        // 2024-03-01 00:00:00 UTC = 1709251200
+        assert_eq!(format_utc_from_epoch(1709251200, false), "2024-03-01 00:00");
     }
 }

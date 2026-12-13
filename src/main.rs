@@ -223,7 +223,8 @@ pub struct AgentState {
 impl AgentState {
     pub fn new(initial_dir: Option<PathBuf>) -> Result<Self> {
         let config_dir = dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("~/.config"))
+            .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
+            .ok_or_else(|| anyhow::anyhow!("Cannot determine user config directory"))?
             .join("openrouter");
         fs::create_dir_all(&config_dir)?;
         #[cfg(unix)]
@@ -427,48 +428,8 @@ impl AgentState {
     }
 
     pub fn save_config(&self) -> Result<()> {
-        static CFG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = CFG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let data = serde_json::to_string_pretty(&self.config)?;
-        let parent = self.config_path.parent().unwrap_or_else(|| Path::new("."));
-        let tmp_path = parent.join(format!(
-            ".config.{}.{}.{}.tmp",
-            std::process::id(),
-            seq,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-
-        struct TmpGuard(Option<PathBuf>);
-        impl Drop for TmpGuard {
-            fn drop(&mut self) {
-                if let Some(p) = self.0.take() {
-                    let _ = fs::remove_file(p);
-                }
-            }
-        }
-        let mut tmp_guard = TmpGuard(Some(tmp_path.clone()));
-
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp_path)?;
-            file.write_all(data.as_bytes())?;
-            file.sync_all()?;
-        }
-        #[cfg(not(unix))]
-        {
-            fs::write(&tmp_path, &data)?;
-        }
-        fs::rename(&tmp_path, &self.config_path)?;
-        tmp_guard.0 = None;
+        security::atomic_write_bytes(&self.config_path, data.as_bytes(), Some(0o600))?;
         Ok(())
     }
 

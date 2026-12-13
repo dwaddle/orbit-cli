@@ -30,12 +30,13 @@ impl SessionManager {
 
     fn validate_session_id(id: &str) -> Result<()> {
         if id.is_empty()
+            || id.len() > 180
             || !id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
             return Err(anyhow::anyhow!(
-                "Invalid session ID '{}': only ASCII alphanumeric, '_' and '-' are allowed.",
+                "Invalid session ID '{}': must be 1..=180 ASCII alphanumeric, '_' or '-' characters.",
                 id
             ));
         }
@@ -60,6 +61,11 @@ impl SessionManager {
     ) -> Result<PathBuf> {
         Self::validate_session_id(id)?;
         fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
 
         let created_at = chrono_timestamp();
         let snapshot = SessionSnapshot {
@@ -72,51 +78,7 @@ impl SessionManager {
 
         let file_path = dir.join(format!("{}.json", id));
         let json = serde_json::to_string_pretty(&snapshot)?;
-
-        // Atomic write via unique temp file with restrictive 0o600 permissions before writing
-        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_name = format!(
-            ".{}.{}.{}.{}.tmp",
-            id,
-            std::process::id(),
-            seq,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
-        let tmp_path = dir.join(tmp_name);
-
-        struct TmpGuard(Option<PathBuf>);
-        impl Drop for TmpGuard {
-            fn drop(&mut self) {
-                if let Some(p) = self.0.take() {
-                    let _ = fs::remove_file(p);
-                }
-            }
-        }
-        let mut tmp_guard = TmpGuard(Some(tmp_path.clone()));
-
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp_path)?;
-            file.write_all(json.as_bytes())?;
-            file.sync_all()?;
-        }
-        #[cfg(not(unix))]
-        {
-            fs::write(&tmp_path, &json)?;
-        }
-
-        fs::rename(&tmp_path, &file_path)?;
-        tmp_guard.0 = None;
+        crate::security::atomic_write_bytes(&file_path, json.as_bytes(), Some(0o600))?;
         Ok(file_path)
     }
 
@@ -156,16 +118,11 @@ impl SessionManager {
 }
 
 fn chrono_timestamp() -> String {
-    let out = std::process::Command::new("date")
-        .arg("+%Y-%m-%dT%H:%M:%S")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|_| "2026-10-24T08:00:00".to_string());
-    if out.is_empty() {
-        "2026-10-24T08:00:00".to_string()
-    } else {
-        out
-    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    crate::memory::format_utc_from_epoch(secs, true)
 }
 
 #[cfg(test)]
@@ -237,5 +194,12 @@ mod tests {
         let loaded = SessionManager::load_session_in_dir(temp.path(), "valid_session-1").unwrap();
         assert_eq!(loaded.id, "valid_session-1");
         assert_eq!(loaded.messages.len(), 1);
+
+        // Overlong session ID (>180 chars) must be rejected before hitting ENAMETOOLONG
+        let overlong = "a".repeat(220);
+        let err =
+            SessionManager::save_session_in_dir(temp.path(), &overlong, "test/model", ws, vec![])
+                .unwrap_err();
+        assert!(err.to_string().contains("1..=180"));
     }
 }

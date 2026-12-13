@@ -31,6 +31,9 @@ pub struct CheckpointManager {
     next_id: Arc<AtomicUsize>,
 }
 
+const MAX_CHECKPOINTS: usize = 50;
+const MAX_SNAPSHOT_BYTES: u64 = 10 * 1024 * 1024;
+
 impl CheckpointManager {
     pub fn new() -> Self {
         Self {
@@ -40,10 +43,35 @@ impl CheckpointManager {
     }
 
     /// Records a snapshot of `path` before modification, returning an error if an existing
-    /// file cannot be read.
+    /// file cannot be read or exceeds `MAX_SNAPSHOT_BYTES`.
     pub fn try_record_before_modify(&self, path: &Path, action: &str) -> Result<usize> {
-        let existed_before = path.exists();
-        let previous_bytes = if existed_before {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let existed_before = meta.is_some();
+        let previous_bytes = if let Some(ref m) = meta {
+            if m.file_type().is_symlink() {
+                return Err(anyhow!(
+                    "Refusing to snapshot symlink '{}' for checkpoint rollback",
+                    path.display()
+                ));
+            }
+            if !m.file_type().is_file() {
+                return Err(anyhow!(
+                    "Refusing to snapshot non-regular file '{}' for checkpoint rollback",
+                    path.display()
+                ));
+            }
+            if m.len() > MAX_SNAPSHOT_BYTES {
+                return Err(anyhow!(
+                    "File '{}' ({} bytes) exceeds checkpoint limit ({} bytes)",
+                    path.display(),
+                    m.len(),
+                    MAX_SNAPSHOT_BYTES
+                ));
+            }
             Some(fs::read(path)?)
         } else {
             None
@@ -51,6 +79,10 @@ impl CheckpointManager {
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.history.lock_safe();
+        if guard.len() >= MAX_CHECKPOINTS {
+            let overflow = guard.len() + 1 - MAX_CHECKPOINTS;
+            guard.drain(0..overflow);
+        }
         guard.push(Snapshot {
             id,
             path: path.to_path_buf(),
@@ -91,10 +123,7 @@ impl CheckpointManager {
         let io_result: Result<RollbackResult> = if snapshot.existed_before {
             if let Some(ref bytes) = snapshot.previous_bytes {
                 (|| {
-                    if let Some(parent) = snapshot.path.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::write(&snapshot.path, bytes)?;
+                    crate::security::atomic_write_bytes(&snapshot.path, bytes, None)?;
                     Ok(RollbackResult {
                         id: snapshot.id,
                         path: snapshot.path.clone(),
@@ -112,11 +141,12 @@ impl CheckpointManager {
             }
         } else {
             (|| {
-                let was_deleted = if snapshot.path.exists() {
-                    fs::remove_file(&snapshot.path)?;
-                    true
-                } else {
-                    false
+                let was_deleted = match fs::symlink_metadata(&snapshot.path) {
+                    Ok(m) if !m.file_type().is_symlink() => {
+                        fs::remove_file(&snapshot.path)?;
+                        true
+                    }
+                    _ => false,
                 };
                 Ok(RollbackResult {
                     id: snapshot.id,
@@ -234,5 +264,28 @@ mod tests {
         let _ = mgr.rollback_last().unwrap();
         let id3 = mgr.record_before_modify(&file, "write_file");
         assert!(id3 > id2, "IDs must be strictly monotonic even after pop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_checkpoint_rejects_symlink_and_caps_history() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.txt");
+        let link = dir.path().join("sym.txt");
+        fs::write(&target, "real").unwrap();
+        symlink(&target, &link).unwrap();
+
+        let mgr = CheckpointManager::new();
+        let err = mgr
+            .try_record_before_modify(&link, "write_file")
+            .unwrap_err();
+        assert!(err.to_string().contains("symlink"));
+
+        // History must cap at MAX_CHECKPOINTS
+        for _ in 0..(MAX_CHECKPOINTS + 5) {
+            mgr.try_record_before_modify(&target, "write_file").unwrap();
+        }
+        assert_eq!(mgr.list_checkpoints().len(), MAX_CHECKPOINTS);
     }
 }

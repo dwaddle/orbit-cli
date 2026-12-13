@@ -265,24 +265,63 @@ pub fn is_home_or_root(dir: &Path) -> bool {
     false
 }
 
+/// Checks whether `path` should be ignored relative to `root` (so workspaces located under
+/// an ancestor directory named e.g. `build`, `out`, or `.git/orbit-sandboxes` are never blinded).
+pub fn is_ignored_path_in_root(path: &Path, root: &Path) -> bool {
+    if path.is_symlink() {
+        return true;
+    }
+    if let Ok(rel) = path.strip_prefix(root) {
+        return is_ignored_relative_path(rel);
+    }
+    // Fallback for relative or symlinked `root` vs canonicalized watcher paths
+    if let (Ok(canon_path), Ok(canon_root)) = (path.canonicalize(), root.canonicalize()) {
+        if let Ok(rel) = canon_path.strip_prefix(&canon_root) {
+            return is_ignored_relative_path(rel);
+        }
+    }
+    is_ignored_relative_path(path)
+}
+
+fn is_ignored_relative_path(rel: &Path) -> bool {
+    let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name.starts_with('.') {
+        return true;
+    }
+    for comp in rel.components() {
+        if let std::path::Component::Normal(os_name) = comp {
+            let s = os_name.to_str().unwrap_or("");
+            if matches!(
+                s,
+                "target"
+                    | "node_modules"
+                    | "vendor"
+                    | ".git"
+                    | ".orbit"
+                    | "dist"
+                    | "build"
+                    | "venv"
+                    | ".venv"
+                    | "__pycache__"
+                    | ".pytest_cache"
+                    | ".mypy_cache"
+                    | ".ruff_cache"
+                    | "pkg"
+                    | "out"
+                    | "cache"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn is_ignored_path(path: &Path) -> bool {
     if path.is_symlink() {
         return true;
     }
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    name.starts_with('.')
-        || name == "target"
-        || name == "node_modules"
-        || name == "vendor"
-        || name == ".git"
-        || name == "dist"
-        || name == "build"
-        || name == "venv"
-        || name == ".venv"
-        || name == "__pycache__"
-        || name == "pkg"
-        || name == "out"
-        || name == "cache"
+    is_ignored_relative_path(path)
 }
 
 /// Recursively traverses `root_dir` extracting symbol maps across project source files.
@@ -347,7 +386,7 @@ fn collect_source_files(
             break;
         }
         let path = entry.path();
-        if is_ignored_path(&path) {
+        if is_ignored_path_in_root(&path, base_dir) {
             continue;
         }
 

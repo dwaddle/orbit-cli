@@ -1,10 +1,31 @@
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
-    terminal::{disable_raw_mode, enable_raw_mode},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, LeaveAlternateScreen},
 };
 use rustyline::error::ReadlineError;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Once;
+
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+/// Installs a process-wide panic hook that restores terminal raw mode, alternate screen,
+/// and cursor state before delegating to the default panic hook. Essential under
+/// `[profile.release] panic = "abort"` where `Drop` guards do not run.
+pub fn install_terminal_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = disable_raw_mode();
+            let mut stdout = io::stdout();
+            let _ = execute!(stdout, LeaveAlternateScreen, crossterm::cursor::Show);
+            let _ = write!(stdout, "\x1b[2 q");
+            let _ = stdout.flush();
+            prev_hook(info);
+        }));
+    });
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModalMode {
@@ -17,6 +38,7 @@ pub struct RawModeGuard;
 
 impl RawModeGuard {
     pub fn new() -> io::Result<Self> {
+        install_terminal_panic_hook();
         enable_raw_mode()?;
         Ok(RawModeGuard)
     }
@@ -664,7 +686,7 @@ pub fn read_modal_line(
                         state.cursor = 0;
                     }
                     KeyCode::Char('$') | KeyCode::End => {
-                        state.cursor = state.buffer.len().saturating_sub(1);
+                        state.cursor = visual_end_cursor(&state.buffer);
                     }
                     KeyCode::Char('y') | KeyCode::Char('Y') => {
                         state.yank_buffer = state.buffer[start..end_boundary].to_string();
@@ -701,6 +723,14 @@ pub fn read_modal_line(
             is_continuation,
         )
         .map_err(ReadlineError::Io)?;
+    }
+}
+
+fn visual_end_cursor(buffer: &str) -> usize {
+    if buffer.is_empty() {
+        0
+    } else {
+        prev_char_boundary(buffer, buffer.len())
     }
 }
 
@@ -778,5 +808,16 @@ mod tests {
 
         state.buffer.drain(0..end_bound);
         assert_eq!(state.buffer, " world");
+    }
+
+    #[test]
+    fn test_visual_end_cursor_multibyte_utf8_stays_on_char_boundary() {
+        let buf = "hello 😊".to_string(); // '😊' spans bytes 6..10
+        let end_cursor = visual_end_cursor(&buf);
+        assert_eq!(end_cursor, 6);
+        assert!(buf.is_char_boundary(end_cursor));
+        let end_bound = next_char_boundary(&buf, end_cursor);
+        assert_eq!(&buf[end_cursor..end_bound], "😊");
+        assert_eq!(visual_end_cursor(""), 0);
     }
 }

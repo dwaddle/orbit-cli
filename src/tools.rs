@@ -294,34 +294,45 @@ async fn execute_tool_internal(
 
             let path_display = safe_path.display().to_string();
 
-            // Interactive diff approval check (fail-closed on I/O error)
+            // Interactive diff approval check (fail-closed on I/O error; preserves $EDITOR edits)
+            let mut final_content = content.to_string();
             if state.config.diff_approval_required && !quiet {
                 let existing = fs::read_to_string(&safe_path).unwrap_or_default();
                 let diff = diff_review::generate_unified_diff(&existing, content, &path_display);
-                if !diff_review::prompt_diff_approval(&diff, &path_display).unwrap_or(false) {
-                    return format!("Modification to {} was rejected by user.", path_display);
+                match diff_review::prompt_diff_approval_with_content(&diff, &path_display, content)
+                {
+                    Ok(diff_review::DiffApproval::Approved) => {}
+                    Ok(diff_review::DiffApproval::Edited(edited)) => {
+                        final_content = edited;
+                    }
+                    Ok(diff_review::DiffApproval::Rejected) => {
+                        return format!("Modification to {} was rejected by user.", path_display);
+                    }
+                    Err(e) => {
+                        return format!(
+                            "Diff approval failed for {} (aborted write): {}",
+                            path_display, e
+                        );
+                    }
                 }
             }
 
-            // Snapshot before write
-            state
+            // Snapshot before write (fail-closed if existing file cannot be snapshotted)
+            if let Err(e) = state
                 .checkpoint_mgr
-                .record_before_modify(&safe_path, "write_file");
-
-            if let Some(parent) = safe_path.parent() {
-                if let Err(e) = fs::create_dir_all(parent) {
-                    return format!(
-                        "Failed to create parent directory for {}: {}",
-                        path_display, e
-                    );
-                }
+                .try_record_before_modify(&safe_path, "write_file")
+            {
+                return format!(
+                    "Checkpoint capture failed for {} (aborted write to prevent data loss): {}",
+                    path_display, e
+                );
             }
 
-            match fs::write(&safe_path, content) {
+            match security::atomic_write_bytes(&safe_path, final_content.as_bytes(), None) {
                 Ok(_) => {
                     let mut res = format!(
                         "Successfully wrote {} bytes to {}",
-                        content.len(),
+                        final_content.len(),
                         path_display
                     );
 
@@ -376,7 +387,7 @@ async fn execute_tool_internal(
                         }
                         match review::AdversarialReviewer::review_code(
                             &path_display,
-                            content,
+                            &final_content,
                             "Automatic post-write safety and regression review",
                             &state.config.api_key,
                         )
@@ -418,9 +429,18 @@ async fn execute_tool_internal(
                 ("".to_string(), body.to_string())
             };
 
-            let safe_target = if !target_path.is_empty() {
+            let effective_raw_target = if !target_path.is_empty() {
+                target_path
+            } else {
+                patch::parse_patch_blocks(&patch_payload)
+                    .ok()
+                    .and_then(|(embedded, _)| embedded)
+                    .unwrap_or_default()
+            };
+
+            let safe_target = if !effective_raw_target.is_empty() {
                 match security::WorkspaceSandbox::sanitize_path_with_mode(
-                    Path::new(&target_path),
+                    Path::new(&effective_raw_target),
                     &state.workspace_dir,
                     state.config.sandbox_mode,
                     true,
@@ -429,14 +449,20 @@ async fn execute_tool_internal(
                     Err(e) => return format!("Security Sandbox Error: {}", e),
                 }
             } else {
-                target_path
+                effective_raw_target
             };
 
-            // Snapshot target file before patch
+            // Snapshot target file before patch (fail-closed so we never mutate without snapshot)
             if !safe_target.is_empty() {
-                state
+                if let Err(e) = state
                     .checkpoint_mgr
-                    .record_before_modify(Path::new(&safe_target), "apply_patch");
+                    .try_record_before_modify(Path::new(&safe_target), "apply_patch")
+                {
+                    return format!(
+                        "Checkpoint capture failed for {} (aborted patch to prevent data loss): {}",
+                        safe_target, e
+                    );
+                }
                 state
                     .working_memory
                     .lock_safe()
@@ -905,9 +931,16 @@ async fn execute_tool_internal(
                 Ok(p) => p,
                 Err(e) => return format!("Security Sandbox Error: {}", e),
             };
-            match lsp::execute_lsp_query(&state.workspace_dir, &safe_lsp_path, line, col, &action) {
-                Ok(res) => res,
-                Err(e) => format!("LSP Query Error: {}", e),
+            let ws_for_lsp = state.workspace_dir.clone();
+            let action_for_lsp = action.clone();
+            match tokio::task::spawn_blocking(move || {
+                lsp::execute_lsp_query(&ws_for_lsp, &safe_lsp_path, line, col, &action_for_lsp)
+            })
+            .await
+            {
+                Ok(Ok(res)) => res,
+                Ok(Err(e)) => format!("LSP Query Error: {}", e),
+                Err(e) => format!("LSP Query Task Join Error: {}", e),
             }
         }
         "genetic_fuzz" => {
