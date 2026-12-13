@@ -808,6 +808,52 @@ impl SecretRedactor {
     }
 }
 
+/// Safely reads a bounded, secret-redacted regular file within the active workspace sandbox.
+/// Returns `(canonical_path, redacted_body, was_truncated)`.
+pub fn read_bounded_attached_file(
+    path_str: &str,
+    workspace: &Path,
+    mode: SandboxMode,
+    redactor: &SecretRedactor,
+    max_bytes: usize,
+) -> Result<(PathBuf, String, bool), String> {
+    use std::io::Read;
+
+    let safe_path =
+        WorkspaceSandbox::sanitize_path_with_mode(Path::new(path_str), workspace, mode, false)?;
+    // Pre-open check prevents blocking indefinitely on FIFOs/named pipes;
+    // post-open fd metadata check prevents concurrent TOCTOU swap.
+    let pre_meta = std::fs::metadata(&safe_path)
+        .map_err(|e| format!("Failed to inspect '{}': {}", path_str, e))?;
+    if !pre_meta.file_type().is_file() {
+        return Err(format!("'{}' is not a regular file", path_str));
+    }
+    let file = std::fs::File::open(&safe_path)
+        .map_err(|e| format!("Failed to open '{}': {}", path_str, e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to inspect '{}': {}", path_str, e))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("'{}' is not a regular file", path_str));
+    }
+
+    let read_cap = (max_bytes as u64).saturating_add(256);
+    let mut buf = Vec::new();
+    file.take(read_cap)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read '{}': {}", path_str, e))?;
+
+    let raw = String::from_utf8_lossy(&buf);
+    let redacted = redactor.redact(&raw);
+    let truncated = redacted.len() > max_bytes || (buf.len() as u64) >= read_cap;
+    let body = if redacted.len() > max_bytes {
+        truncate_utf8(&redacted, max_bytes).to_string()
+    } else {
+        redacted
+    };
+    Ok((safe_path, body, truncated))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1166,5 +1212,42 @@ mod tests {
             let cfg_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
             assert_eq!(cfg_mode, 0o600);
         }
+    }
+
+    #[test]
+    fn test_read_bounded_attached_file_sandbox_redaction_and_cap() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        let redactor = SecretRedactor::default();
+
+        // Rejects directory (non-regular file)
+        let sub = ws.join("subdir");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(
+            read_bounded_attached_file("subdir", ws, SandboxMode::Strict, &redactor, 1024).is_err()
+        );
+
+        // Rejects path traversal outside workspace
+        assert!(read_bounded_attached_file(
+            "../../etc/passwd",
+            ws,
+            SandboxMode::Strict,
+            &redactor,
+            1024
+        )
+        .is_err());
+
+        // Redacts secrets and enforces byte cap
+        let secret_file = ws.join("notes.txt");
+        let payload = format!("token: sk-1234567890abcdef1234567890 {}", "a".repeat(200));
+        std::fs::write(&secret_file, payload).unwrap();
+
+        let (_, body, truncated) =
+            read_bounded_attached_file("notes.txt", ws, SandboxMode::Strict, &redactor, 64)
+                .unwrap();
+        assert!(truncated);
+        assert!(body.len() <= 64);
+        assert!(!body.contains("sk-1234567890"));
+        assert!(body.contains("[REDACTED_SECRET]"));
     }
 }

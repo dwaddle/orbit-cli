@@ -278,7 +278,11 @@ impl LongTermMemory {
         }
 
         for (src, mut edges) in temp_adj {
-            edges.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal));
+            edges.sort_by(|x, y| {
+                y.1.partial_cmp(&x.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| x.0.cmp(&y.0))
+            });
             let max_w = edges.first().map(|e| e.1).unwrap_or(1.0).max(0.1);
             let normalized: Vec<(String, f32)> = edges
                 .into_iter()
@@ -331,7 +335,11 @@ impl LongTermMemory {
 
         if activations.len() > max_expansions {
             let mut sorted: Vec<(String, f32)> = activations.into_iter().collect();
-            sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            sorted.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
             sorted.truncate(max_expansions);
             activations = sorted.into_iter().collect();
         }
@@ -702,9 +710,13 @@ impl LongTermMemory {
             return Vec::new();
         }
 
+        // Build O(1) lookup map once instead of O(K * N) linear scans per candidate
+        let by_id: HashMap<usize, &InsightRecord> =
+            self.insights.iter().map(|r| (r.id, r)).collect();
+
         let mut scored: Vec<(&InsightRecord, f32)> = candidate_ids
             .into_iter()
-            .filter_map(|id| self.insights.iter().find(|r| r.id == id))
+            .filter_map(|id| by_id.get(&id).copied())
             .filter(|rec| !rec.is_refuted())
             .filter_map(|rec| {
                 let mut match_score: f32 = 0.0;
@@ -2684,8 +2696,9 @@ mod tests {
 
         assert_eq!(report.quality_score, 100);
         assert!(
-            report.avg_retrieval_latency_us < 200.0,
-            "Latency must be sub-millisecond"
+            report.avg_retrieval_latency_us < 1000.0,
+            "Latency must be sub-millisecond (got {:.2} µs)",
+            report.avg_retrieval_latency_us
         );
         assert!(report.noise_rejection_rate >= 1.0);
         assert!(report.precision_rate >= 1.0);

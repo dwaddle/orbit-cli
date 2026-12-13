@@ -55,7 +55,7 @@ impl BudgetEnforcer {
     }
 
     pub fn set_hard_cap(&mut self, cap: Option<f64>) {
-        self.config.hard_cap_usd = cap;
+        self.config.hard_cap_usd = cap.filter(|c| c.is_finite() && *c > 0.0);
         self.soft_cap_warned = false;
     }
 
@@ -63,13 +63,31 @@ impl BudgetEnforcer {
         self.config.fallback_to_free = enable;
     }
 
+    /// Non-mutating hard-cap check for auxiliary subsystems; never consumes `soft_cap_warned`.
+    pub fn check_hard_cap(&self, current_cost: f64) -> BudgetVerdict {
+        let hard_cap = match self.config.hard_cap_usd {
+            Some(cap) if cap.is_finite() && cap > 0.0 => cap,
+            _ => return BudgetVerdict::Ok,
+        };
+        if !current_cost.is_finite() || current_cost >= hard_cap {
+            BudgetVerdict::HardCapExceeded {
+                current: current_cost,
+                limit: hard_cap,
+                switch_to_free: self.config.fallback_to_free,
+                fallback_model: self.config.free_fallback_model.clone(),
+            }
+        } else {
+            BudgetVerdict::Ok
+        }
+    }
+
     pub fn evaluate(&mut self, current_cost: f64) -> BudgetVerdict {
         let hard_cap = match self.config.hard_cap_usd {
-            Some(cap) if cap > 0.0 => cap,
+            Some(cap) if cap.is_finite() && cap > 0.0 => cap,
             _ => return BudgetVerdict::Ok,
         };
 
-        if current_cost >= hard_cap {
+        if !current_cost.is_finite() || current_cost >= hard_cap {
             return BudgetVerdict::HardCapExceeded {
                 current: current_cost,
                 limit: hard_cap,
@@ -99,7 +117,7 @@ impl BudgetEnforcer {
         ));
         out.push_str(&format!("  Current Spent:    ${:.4} USD\n", current_cost));
         match self.config.hard_cap_usd {
-            Some(cap) => {
+            Some(cap) if cap.is_finite() && cap > 0.0 => {
                 let pct = (current_cost / cap) * 100.0;
                 let soft = cap * self.config.soft_cap_pct;
                 let bar = render_progress_bar(current_cost, cap, 30);
@@ -123,7 +141,7 @@ impl BudgetEnforcer {
                     self.config.free_fallback_model
                 ));
             }
-            None => {
+            _ => {
                 out.push_str("  Budget Limit:     UNLIMITED (No hard cap set)\n");
                 out.push_str("  Set limit with:   /budget <amount_usd> (e.g. /budget 0.50)\n");
             }
@@ -216,5 +234,37 @@ mod tests {
         assert!(!bar_half.is_empty());
         let bar_full = render_progress_bar(1.2, 1.0, 10);
         assert!(!bar_full.is_empty());
+    }
+
+    #[test]
+    fn test_budget_enforcer_rejects_non_finite_and_zero_caps() {
+        let mut enforcer = BudgetEnforcer::new(BudgetConfig::default());
+        enforcer.set_hard_cap(Some(f64::INFINITY));
+        assert_eq!(enforcer.config.hard_cap_usd, None);
+        enforcer.set_hard_cap(Some(f64::NAN));
+        assert_eq!(enforcer.config.hard_cap_usd, None);
+        enforcer.set_hard_cap(Some(0.0));
+        assert_eq!(enforcer.config.hard_cap_usd, None);
+        let status = enforcer.format_status(0.0);
+        assert!(!status.contains("NaN"));
+
+        // Non-finite current_cost must fail closed when a hard cap is active
+        enforcer.set_hard_cap(Some(1.0));
+        assert!(matches!(
+            enforcer.evaluate(f64::NAN),
+            BudgetVerdict::HardCapExceeded { .. }
+        ));
+        assert!(matches!(
+            enforcer.evaluate(f64::INFINITY),
+            BudgetVerdict::HardCapExceeded { .. }
+        ));
+
+        // Non-mutating check_hard_cap must not consume the one-shot SoftCapWarning latch
+        enforcer.set_hard_cap(Some(1.0));
+        assert!(matches!(enforcer.check_hard_cap(0.85), BudgetVerdict::Ok));
+        assert!(matches!(
+            enforcer.evaluate(0.85),
+            BudgetVerdict::SoftCapWarning { .. }
+        ));
     }
 }

@@ -116,17 +116,40 @@ pub fn auto_prune_context(
 
     // Step 2: Sliding-Window summarization of older turns if still above threshold
     if current_tokens >= threshold && history.len() > preserve_recent + 2 {
+        const SUMMARY_HEADER: &str =
+            "[SLIDING-WINDOW CONVERSATION SUMMARY (Compacted earlier turns to avoid context overflow)]:";
+        const MAX_SUMMARY_BULLETS: usize = 30;
+
         let older_messages: Vec<Message> = history.drain(0..prune_range_end).collect();
         turns_compacted = older_messages.len();
 
-        let mut summary = String::from(
-            "[SLIDING-WINDOW CONVERSATION SUMMARY (Compacted earlier turns to avoid context overflow)]:\n",
-        );
-
+        let mut bullets: Vec<String> = Vec::new();
         for m in older_messages {
-            let snippet = m.content.lines().next().unwrap_or("").trim();
-            let preview = crate::security::truncate_utf8(snippet, 100);
-            summary.push_str(&format!("• {}: {}\n", m.role.to_uppercase(), preview));
+            // Preserve previously compacted bullets on 2nd+ compaction passes instead of
+            // discarding everything except the header line.
+            if m.role == "system" && m.content.starts_with(SUMMARY_HEADER) {
+                for line in m.content.lines().skip(1) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        bullets.push(trimmed.to_string());
+                    }
+                }
+            } else {
+                let snippet = m.content.lines().next().unwrap_or("").trim();
+                let preview = crate::security::truncate_utf8(snippet, 100);
+                bullets.push(format!("• {}: {}", m.role.to_uppercase(), preview));
+            }
+        }
+
+        if bullets.len() > MAX_SUMMARY_BULLETS {
+            let drop_count = bullets.len() - MAX_SUMMARY_BULLETS;
+            bullets.drain(0..drop_count);
+        }
+
+        let mut summary = format!("{}\n", SUMMARY_HEADER);
+        for b in bullets {
+            summary.push_str(&b);
+            summary.push('\n');
         }
 
         history.insert(
@@ -313,6 +336,71 @@ mod tests {
         assert!(
             history[0].content.len() < big_line.len(),
             "Single-line tool output must shrink, not double"
+        );
+    }
+
+    #[test]
+    fn test_second_compaction_preserves_prior_summary_bullets() {
+        let mut history: Vec<Message> = (0..10)
+            .map(|i| Message {
+                role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
+                content: format!("turn-marker-{} {}", i, "x".repeat(400)),
+            })
+            .collect();
+
+        let res1 = auto_prune_context(&mut history, "sys", 500, 0.5);
+        assert!(res1.turns_compacted > 0);
+        assert!(history[0].content.contains("turn-marker-0"));
+
+        // Add more turns and compact a second time
+        for i in 10..16 {
+            history.push(Message {
+                role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
+                content: format!("turn-marker-{} {}", i, "y".repeat(400)),
+            });
+        }
+        let res2 = auto_prune_context(&mut history, "sys", 500, 0.5);
+        assert!(res2.turns_compacted > 0);
+        assert!(
+            history[0].content.contains("turn-marker-0"),
+            "Second compaction must preserve earlier summary bullets, got:\n{}",
+            history[0].content
+        );
+        assert!(history[0].content.contains("turn-marker-10"));
+    }
+
+    #[test]
+    fn test_compaction_caps_summary_bullets_at_30() {
+        let mut history: Vec<Message> = (0..45)
+            .map(|i| Message {
+                role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
+                content: format!("bullet-id-{:02} {}", i, "z".repeat(200)),
+            })
+            .collect();
+
+        let res = auto_prune_context(&mut history, "sys", 500, 0.5);
+        assert!(res.pruned);
+        let bullet_count = history[0]
+            .content
+            .lines()
+            .filter(|l| l.trim_start().starts_with("• "))
+            .count();
+        assert_eq!(
+            bullet_count, 30,
+            "Summary bullets must be capped at exactly 30, got {}",
+            bullet_count
+        );
+        assert!(
+            !history[0].content.contains("bullet-id-00"),
+            "Oldest bullets should be evicted when exceeding 30"
+        );
+        assert!(
+            !history[0].content.contains("bullet-id-10"),
+            "Bullets older than the 30-item cap should be evicted"
+        );
+        assert!(
+            history[0].content.contains("bullet-id-11"),
+            "First bullet within the 30-item cap should be retained"
         );
     }
 }

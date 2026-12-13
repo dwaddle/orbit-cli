@@ -107,7 +107,7 @@ impl SessionMetrics {
         completion_price: Option<f64>,
     ) -> f64 {
         let (prompt_rate, completion_rate) = match (prompt_price, completion_price) {
-            (Some(p), Some(c)) => (p, c),
+            (Some(p), Some(c)) if p.is_finite() && p >= 0.0 && c.is_finite() && c >= 0.0 => (p, c),
             _ => Self::default_model_rates(model),
         };
 
@@ -122,7 +122,9 @@ impl SessionMetrics {
 
     fn default_model_rates(model: &str) -> (f64, f64) {
         let m = model.to_lowercase();
-        if m.contains("claude-sonnet") || m.contains("claude-3-5-sonnet") {
+        if m.ends_with(":free") {
+            (0.0, 0.0)
+        } else if m.contains("claude-sonnet") || m.contains("claude-3-5-sonnet") {
             (3.0 / 1_000_000.0, 15.0 / 1_000_000.0)
         } else if m.contains("claude-opus") {
             (15.0 / 1_000_000.0, 75.0 / 1_000_000.0)
@@ -136,14 +138,18 @@ impl SessionMetrics {
             (0.55 / 1_000_000.0, 2.19 / 1_000_000.0)
         } else if m.contains("deepseek-chat") || m.contains("deepseek-v3") {
             (0.14 / 1_000_000.0, 0.28 / 1_000_000.0)
-        } else if m.contains("gpt-4o") {
-            (2.50 / 1_000_000.0, 10.0 / 1_000_000.0)
         } else if m.contains("gpt-4o-mini") {
             (0.15 / 1_000_000.0, 0.60 / 1_000_000.0)
+        } else if m.contains("gpt-4o") {
+            (2.50 / 1_000_000.0, 10.0 / 1_000_000.0)
         } else {
             // General conservative baseline ($1 / $3 per M tokens)
             (1.0 / 1_000_000.0, 3.0 / 1_000_000.0)
         }
+    }
+
+    pub async fn total_cost(&self) -> f64 {
+        self.inner.lock().await.total_cost_usd
     }
 
     pub async fn snapshot(&self) -> SessionMetricsInner {
@@ -305,5 +311,42 @@ mod tests {
         // Full prompt rate is $3/M, 100% cached gets 90% discount -> $0.30/M
         assert!((cost_full - 3.0).abs() < 1e-6);
         assert!((cost_cached - 0.30).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_cost_calculation_rejects_negative_nan_and_prices_free_and_mini_correctly() {
+        // Negative / NaN / Inf upstream pricing must fall back cleanly instead of poisoning spend
+        let neg = SessionMetrics::calculate_cost(
+            "openai/gpt-4o-mini",
+            1_000_000,
+            0,
+            0,
+            Some(-1.0),
+            Some(-1.0),
+        );
+        assert!(
+            (neg - 0.15).abs() < 1e-6,
+            "gpt-4o-mini must not be shadowed by gpt-4o"
+        );
+
+        let nan_cost = SessionMetrics::calculate_cost(
+            "openai/gpt-4o",
+            1_000_000,
+            0,
+            0,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        );
+        assert!((nan_cost - 2.50).abs() < 1e-6);
+
+        let free_cost = SessionMetrics::calculate_cost(
+            "meta-llama/llama-3.3-70b-instruct:free",
+            1_000_000,
+            1_000_000,
+            0,
+            None,
+            None,
+        );
+        assert_eq!(free_cost, 0.0);
     }
 }

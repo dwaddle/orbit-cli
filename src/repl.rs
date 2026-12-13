@@ -135,12 +135,8 @@ async fn execute_repl_turn(input: &str, state: &mut AgentState, tool_re: &Regex)
         }
     }
 
-    state.history.push(Message {
-        role: "user".to_string(),
-        content: input.to_string(),
-    });
-
-    let total_spent = state.metrics.snapshot().await.total_cost_usd;
+    // Evaluate budget BEFORE pushing the user prompt so halting never leaves a dangling user turn.
+    let total_spent = state.metrics.total_cost().await;
     let verdict = state.budget_enforcer.lock_safe().evaluate(total_spent);
     match verdict {
         budget::BudgetVerdict::SoftCapWarning {
@@ -183,7 +179,7 @@ async fn execute_repl_turn(input: &str, state: &mut AgentState, tool_re: &Regex)
                     .yellow()
                     .bold()
                 );
-                state.config.active_model = fallback_model;
+                state.apply_budget_free_fallback(fallback_model);
             } else {
                 println!(
                     "{}",
@@ -195,6 +191,11 @@ async fn execute_repl_turn(input: &str, state: &mut AgentState, tool_re: &Regex)
         budget::BudgetVerdict::Ok => {}
     }
 
+    state.history.push(Message {
+        role: "user".to_string(),
+        content: input.to_string(),
+    });
+
     let turn_start_time = std::time::Instant::now();
     let mut tool_turn_count = 0;
     let mut verify_tracker = crate::compile_guard::VerifyTracker::default();
@@ -202,6 +203,65 @@ async fn execute_repl_turn(input: &str, state: &mut AgentState, tool_re: &Regex)
 
     loop {
         tool_turn_count += 1;
+        if tool_turn_count > 1 {
+            let spent = state.metrics.total_cost().await;
+            let step_verdict = state.budget_enforcer.lock_safe().evaluate(spent);
+            match step_verdict {
+                budget::BudgetVerdict::SoftCapWarning {
+                    current,
+                    limit,
+                    pct,
+                } => {
+                    println!(
+                        "{}",
+                        format!(
+                            "⚠️ BUDGET WARNING: Session spend (${:.4}) reached {:.1}% of hard cap (${:.4}).",
+                            current, pct, limit
+                        )
+                        .yellow()
+                        .bold()
+                    );
+                }
+                budget::BudgetVerdict::HardCapExceeded {
+                    current,
+                    limit,
+                    switch_to_free,
+                    fallback_model,
+                } => {
+                    if switch_to_free {
+                        println!(
+                            "{}",
+                            format!(
+                                "🔄 BUDGET CAP REACHED mid-turn (${:.4} >= ${:.4}); switching to free fallback: {}",
+                                current, limit, fallback_model
+                            )
+                            .yellow()
+                            .bold()
+                        );
+                        state.apply_budget_free_fallback(fallback_model);
+                    } else {
+                        let halt_msg = format!(
+                            "🛑 BUDGET CAP EXCEEDED mid-turn (${:.4} >= ${:.4}). Pausing autonomous loop.",
+                            current, limit
+                        );
+                        println!("{}", halt_msg.red().bold());
+                        if state
+                            .history
+                            .last()
+                            .map(|m| m.role == "user")
+                            .unwrap_or(false)
+                        {
+                            state.history.push(Message {
+                                role: "assistant".to_string(),
+                                content: halt_msg,
+                            });
+                        }
+                        break;
+                    }
+                }
+                budget::BudgetVerdict::Ok => {}
+            }
+        }
         if tool_turn_count > MAX_TOOL_TURNS {
             let ceiling_msg = format!(
                 "🛑 Reached maximum autonomous tool turn ceiling ({} turns). Pausing turn for user input.",

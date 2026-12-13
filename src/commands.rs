@@ -11,7 +11,6 @@ use anyhow::Result;
 use colored::*;
 use rustyline::config::Configurer;
 use rustyline::{DefaultEditor, EditMode};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -834,13 +833,44 @@ pub async fn handle_slash_command(
             Ok(CommandAction::Handled)
         }
         "/file" => {
-            if !arg.is_empty() {
-                if let Ok(content) = fs::read_to_string(arg) {
-                    state.history.push(Message {
-                        role: "user".to_string(),
-                        content: format!("[ATTACHED FILE: {}]\n{}", arg, content),
-                    });
-                    println!("✅ Attached file context ({})", arg.bold().green());
+            let path_str = arg.trim();
+            if path_str.is_empty() {
+                println!("Usage: /file <path>");
+            } else {
+                const MAX_ATTACH_BYTES: usize = 64 * 1024;
+                match crate::security::read_bounded_attached_file(
+                    path_str,
+                    &state.workspace_dir,
+                    state.config.sandbox_mode,
+                    &state.secret_redactor,
+                    MAX_ATTACH_BYTES,
+                ) {
+                    Ok((safe_path, body, truncated)) => {
+                        let suffix = if truncated {
+                            "\n... (truncated at 64 KiB)"
+                        } else {
+                            ""
+                        };
+                        state.history.push(Message {
+                            role: "user".to_string(),
+                            content: format!(
+                                "[ATTACHED FILE: {}]\n{}{}",
+                                safe_path.display(),
+                                body,
+                                suffix
+                            ),
+                        });
+                        println!(
+                            "✅ Attached file context ({})",
+                            safe_path.display().to_string().bold().green()
+                        );
+                    }
+                    Err(e) => {
+                        println!(
+                            "{}",
+                            format!("❌ Failed to attach '{}': {}", path_str, e).red()
+                        );
+                    }
                 }
             }
             Ok(CommandAction::Handled)
@@ -973,6 +1003,20 @@ pub async fn handle_slash_command(
                 return Ok(CommandAction::Handled);
             };
 
+            let mut dag = dag;
+            match state.check_auxiliary_budget().await {
+                Ok(Some(free_model)) => {
+                    for node in &mut dag.nodes {
+                        node.model = free_model.clone();
+                    }
+                }
+                Ok(None) => {}
+                Err(msg) => {
+                    println!("{}", msg.red().bold());
+                    return Ok(CommandAction::Handled);
+                }
+            }
+
             let initial_count = { state.long_term_memory.lock_safe().insights.len() };
             let rep_res = state
                 .subagent_mgr
@@ -1010,6 +1054,14 @@ pub async fn handle_slash_command(
                 );
                 return Ok(CommandAction::Handled);
             }
+            let review_model_override = match state.check_auxiliary_budget().await {
+                Ok(m) => m,
+                Err(msg) => {
+                    println!("{}", msg.red().bold());
+                    return Ok(CommandAction::Handled);
+                }
+            };
+            const MAX_REVIEW_BYTES: usize = 256 * 1024;
             let target = arg.trim();
             let (target_name, content, notes) = if target.is_empty() || target == "diff" {
                 match git_context::get_git_diff(&state.workspace_dir, None, false) {
@@ -1020,9 +1072,12 @@ pub async fn handle_slash_command(
                             );
                             return Ok(CommandAction::Handled);
                         }
+                        let redacted = state.secret_redactor.redact(&diff);
+                        let bounded =
+                            crate::security::truncate_utf8(&redacted, MAX_REVIEW_BYTES).to_string();
                         (
                             "git diff (workspace)".to_string(),
-                            diff,
+                            bounded,
                             "Active workspace uncommitted changes".to_string(),
                         )
                     }
@@ -1032,24 +1087,41 @@ pub async fn handle_slash_command(
                     }
                 }
             } else {
-                match fs::read_to_string(target) {
-                    Ok(c) => (target.to_string(), c, format!("Review file: {}", target)),
+                match crate::security::read_bounded_attached_file(
+                    target,
+                    &state.workspace_dir,
+                    state.config.sandbox_mode,
+                    &state.secret_redactor,
+                    MAX_REVIEW_BYTES,
+                ) {
+                    Ok((safe_path, body, truncated)) => {
+                        let suffix = if truncated {
+                            "\n... (truncated at 256 KiB)"
+                        } else {
+                            ""
+                        };
+                        (
+                            safe_path.display().to_string(),
+                            format!("{}{}", body, suffix),
+                            format!("Review file: {}", safe_path.display()),
+                        )
+                    }
                     Err(e) => {
                         println!("Failed to read file '{}': {}", target, e);
                         return Ok(CommandAction::Handled);
                     }
                 }
             };
-
             println!(
                 "{}",
                 format!("🛡️ Running adversarial review on '{}'...", target_name).dimmed()
             );
-            match review::AdversarialReviewer::review_code(
+            match review::AdversarialReviewer::review_code_with_model(
                 &target_name,
                 &content,
                 &notes,
                 &state.config.api_key,
+                review_model_override.as_deref(),
             )
             .await
             {
@@ -1237,11 +1309,19 @@ pub async fn handle_slash_command(
                 println!("Usage: /tdd <feature specification>");
                 return Ok(CommandAction::Handled);
             }
+            let tdd_model = match state.check_auxiliary_budget().await {
+                Ok(Some(free_model)) => free_model,
+                Ok(None) => state.config.active_model.clone(),
+                Err(msg) => {
+                    println!("{}", msg.red().bold());
+                    return Ok(CommandAction::Handled);
+                }
+            };
             match tdd::TddOrchestrator::run_tdd_cycle(
                 spec,
                 &state.workspace_dir,
                 &state.config.api_key,
-                &state.config.active_model,
+                &tdd_model,
             )
             .await
             {
@@ -2063,7 +2143,7 @@ pub async fn handle_slash_command(
                     println!("Budget auto-fallback to free models: {}", status_str);
                 }
                 val => match val.parse::<f64>() {
-                    Ok(amt) if amt > 0.0 => {
+                    Ok(amt) if amt.is_finite() && amt > 0.0 => {
                         state.budget_enforcer.lock_safe().set_hard_cap(Some(amt));
                         println!(
                             "{}",

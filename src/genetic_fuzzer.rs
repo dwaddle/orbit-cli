@@ -632,10 +632,8 @@ impl GeneticTestEngine {
 
         let mut child_a = parent_a.genes.clone();
         let mut child_b = parent_b.genes.clone();
-        for i in p1..=p2 {
-            child_a[i] = parent_b.genes[i].clone();
-            child_b[i] = parent_a.genes[i].clone();
-        }
+        child_a[p1..=p2].clone_from_slice(&parent_b.genes[p1..=p2]);
+        child_b[p1..=p2].clone_from_slice(&parent_a.genes[p1..=p2]);
 
         (Chromosome::new(child_a), Chromosome::new(child_b))
     }

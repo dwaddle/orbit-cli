@@ -46,6 +46,16 @@ impl AdversarialReviewer {
         context_notes: &str,
         api_key: &str,
     ) -> Result<ReviewReport> {
+        Self::review_code_with_model(target_name, content, context_notes, api_key, None).await
+    }
+
+    pub async fn review_code_with_model(
+        target_name: &str,
+        content: &str,
+        context_notes: &str,
+        api_key: &str,
+        model_override: Option<&str>,
+    ) -> Result<ReviewReport> {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
             .connect_timeout(std::time::Duration::from_secs(5))
@@ -79,7 +89,7 @@ impl AdversarialReviewer {
             "deepseek/deepseek-r1".to_string(),
             "google/gemini-2.5-flash".to_string(),
         ];
-        let primary_model = "anthropic/claude-sonnet-4.5";
+        let primary_model = model_override.unwrap_or("anthropic/claude-sonnet-4.5");
         let candidates = crate::routing::get_failover_candidates(primary_model, &default_fallbacks);
 
         let user_msg = crate::Message {
@@ -129,10 +139,10 @@ impl AdversarialReviewer {
                 {
                     continue;
                 }
-                let err = resp
-                    .text()
-                    .await
-                    .unwrap_or_else(|_| "Unknown error".to_string());
+                let redactor = crate::security::SecretRedactor::default();
+                let err =
+                    crate::routing::read_bounded_redacted_error(resp, &redactor, 16 * 1024, 2048)
+                        .await;
                 return Err(anyhow::anyhow!(
                     "Reviewer API error (HTTP {}): {}",
                     status.as_u16(),

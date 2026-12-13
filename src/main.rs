@@ -167,14 +167,16 @@ impl OpenRouterModel {
         self.pricing
             .as_ref()
             .and_then(|p| p.prompt.as_deref())
-            .and_then(|s| s.parse().ok())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|p| p.is_finite() && *p >= 0.0)
     }
 
     pub fn completion_price_per_token(&self) -> Option<f64> {
         self.pricing
             .as_ref()
             .and_then(|p| p.completion.as_deref())
-            .and_then(|s| s.parse().ok())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|p| p.is_finite() && *p >= 0.0)
     }
 }
 
@@ -271,9 +273,12 @@ impl AgentState {
             }
         }
 
+        // Do NOT set a total request `.timeout(30s)` here because legitimate SSE completions
+        // stream for >30s; `.read_timeout(90s)` bounds TTFB and stalled sockets, while
+        // `stream_completion_internal` also enforces a 90s per-event SSE idle timeout.
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .connect_timeout(std::time::Duration::from_secs(5))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(90))
             .build()?;
 
         let workspace_dir = match initial_dir {
@@ -437,6 +442,7 @@ impl AgentState {
         let resp = self
             .client
             .get(OPENROUTER_MODELS_URL)
+            .timeout(std::time::Duration::from_secs(30))
             .send()
             .await?
             .json::<ModelsResponse>()
@@ -616,7 +622,7 @@ impl AgentState {
 
     /// Resolves the target model and display tier badge for the current completion turn.
     pub fn resolve_turn_model(&self) -> (String, &'static str) {
-        if self.escalated_to_heavy {
+        if self.escalated_to_heavy && self.config.cascading_enabled {
             (self.config.heavy_model.clone(), " [Heavy-Tier Escalated]")
         } else if self.config.cascading_enabled {
             match routing::classify_prompt_tier(self.current_user_prompt()) {
@@ -625,6 +631,40 @@ impl AgentState {
             }
         } else {
             (self.config.active_model.clone(), "")
+        }
+    }
+
+    /// Switches to a free fallback model after a budget hard-cap breach, clearing any
+    /// active cascading or heavy-tier escalation so the next turn cannot stay on a paid model.
+    pub fn apply_budget_free_fallback(&mut self, fallback_model: String) {
+        self.config.active_model = fallback_model;
+        self.config.cascading_enabled = false;
+        self.escalated_to_heavy = false;
+    }
+
+    /// Evaluates whether an auxiliary LLM subsystem (adversarial reviewer, subagent, DAG)
+    /// may execute under the active session budget.
+    /// Returns `Ok(None)` when within budget, `Ok(Some(free_model))` when hard-cap fallback
+    /// to `:free` is active, or `Err(reason)` when hard-cap blocks paid calls.
+    pub async fn check_auxiliary_budget(&self) -> Result<Option<String>, String> {
+        let spent = self.metrics.total_cost().await;
+        match self.budget_enforcer.lock_safe().check_hard_cap(spent) {
+            budget::BudgetVerdict::HardCapExceeded {
+                current,
+                limit,
+                switch_to_free,
+                fallback_model,
+            } => {
+                if switch_to_free {
+                    Ok(Some(fallback_model))
+                } else {
+                    Err(format!(
+                        "🛑 Budget cap exceeded (${:.4} >= ${:.4}); auxiliary paid call blocked.",
+                        current, limit
+                    ))
+                }
+            }
+            _ => Ok(None),
         }
     }
 
@@ -918,7 +958,7 @@ pub async fn stream_completion_internal(
     let static_sys_prompt = state.static_system_prompt();
     let dynamic_mem_ctx = state.dynamic_memory_context();
 
-    // 3. Failover Candidate Chain Resolution:
+    // 3. Failover Candidate Chain Resolution (suppresses paid fallbacks for `:free` models):
     let candidates = routing::get_failover_candidates(&target_model, &state.config.fallback_models);
     let is_terminal = matches!(mode, StreamOutputMode::TerminalRepl { .. });
 
@@ -989,10 +1029,9 @@ pub async fn stream_completion_internal(
             if let Some(ref mut s) = spinner {
                 s.stop_and_clear();
             }
-            let err_text = resp
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
+            let err_text =
+                routing::read_bounded_redacted_error(resp, &state.secret_redactor, 16 * 1024, 2048)
+                    .await;
             if routing::is_retryable_status(status.as_u16()) && candidate_idx + 1 < candidates.len()
             {
                 let next = &candidates[candidate_idx + 1];
@@ -1048,13 +1087,38 @@ pub async fn stream_completion_internal(
             _ => None,
         };
 
-        while let Some(event) = stream.next().await {
+        const SSE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+        const MAX_COMPLETION_BYTES: usize = 8 * 1024 * 1024;
+        let flush_on_err = |h: &mut Option<highlight::StreamingHighlighter>, started: bool| {
+            if let Some(hl) = h {
+                hl.flush();
+                if started {
+                    println!();
+                }
+            }
+        };
+        while let Some(event) = match tokio::time::timeout(SSE_IDLE_TIMEOUT, stream.next()).await {
+            Ok(opt) => opt,
+            Err(_) => {
+                flush_on_err(&mut highlighter, ttft_ms.is_some());
+                return Err(anyhow::anyhow!(
+                    "SSE stream idle timeout after {}s waiting for next chunk",
+                    SSE_IDLE_TIMEOUT.as_secs()
+                ));
+            }
+        } {
             match event {
                 Ok(evt) => {
                     if evt.data == "[DONE]" {
                         break;
                     }
                     if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(&evt.data) {
+                        if let Some(err_obj) = chunk.get("error").filter(|e| !e.is_null()) {
+                            flush_on_err(&mut highlighter, ttft_ms.is_some());
+                            let redacted = state.secret_redactor.redact(&err_obj.to_string());
+                            let bounded = security::truncate_utf8(&redacted, 2048);
+                            return Err(anyhow::anyhow!("OpenRouter SSE Error: {}", bounded));
+                        }
                         if let Some(content) = chunk["choices"][0]["delta"]["content"].as_str() {
                             if ttft_ms.is_none() {
                                 ttft_ms = Some(start_time.elapsed().as_millis());
@@ -1073,15 +1137,34 @@ pub async fn stream_completion_internal(
                                     io::stdout().flush()?;
                                 }
                             }
+                            let rem = MAX_COMPLETION_BYTES.saturating_sub(full_text.len());
+                            if rem == 0 {
+                                break;
+                            }
+                            let slice = security::truncate_utf8(content, rem);
+                            let hit_cap = slice.len() < content.len()
+                                || full_text.len() + slice.len() >= MAX_COMPLETION_BYTES;
                             if let Some(h) = &mut highlighter {
-                                h.feed(content);
+                                h.feed(slice);
+                                if hit_cap {
+                                    h.feed("\n... [completion truncated at 8 MiB limit]");
+                                }
                             }
                             if let StreamOutputMode::Channel(ref tx) = mode {
-                                let _ = tx.send(content.to_string());
+                                let _ = tx.send(slice.to_string());
+                                if hit_cap {
+                                    let _ = tx.send(
+                                        "\n... [completion truncated at 8 MiB limit]".to_string(),
+                                    );
+                                }
                             }
-                            full_text.push_str(content);
+                            full_text.push_str(slice);
+                            if hit_cap {
+                                full_text.push_str("\n... [completion truncated at 8 MiB limit]");
+                                break;
+                            }
                         }
-                        if let Some(usage_val) = chunk.get("usage") {
+                        if let Some(usage_val) = chunk.get("usage").filter(|u| u.is_object()) {
                             let p = usage_val["prompt_tokens"].as_u64().unwrap_or(0);
                             let c = usage_val["completion_tokens"].as_u64().unwrap_or(0);
                             let t = usage_val["total_tokens"].as_u64().unwrap_or(p + c);
@@ -1099,6 +1182,7 @@ pub async fn stream_completion_internal(
                     }
                 }
                 Err(e) => {
+                    flush_on_err(&mut highlighter, ttft_ms.is_some());
                     return Err(anyhow::anyhow!("SSE stream error during completion: {}", e));
                 }
             }
@@ -1854,5 +1938,93 @@ mod tests {
         // Escalated turn uses heavy_model context window (200,000)
         state.escalated_to_heavy = true;
         assert_eq!(state.active_context_limit(), 200_000);
+
+        // Budget free fallback clears cascading and heavy escalation so turn resolves to free model
+        state.apply_budget_free_fallback("meta-llama/llama-3.3-70b:free".to_string());
+        assert!(!state.config.cascading_enabled);
+        assert!(!state.escalated_to_heavy);
+        assert_eq!(
+            state.resolve_turn_model(),
+            ("meta-llama/llama-3.3-70b:free".to_string(), "")
+        );
+    }
+
+    #[test]
+    fn test_openrouter_model_pricing_rejects_invalid_values() {
+        let valid = OpenRouterModel {
+            id: "openai/gpt-4o".to_string(),
+            name: "GPT-4o".to_string(),
+            context_length: Some(128_000),
+            pricing: Some(ModelPricing {
+                prompt: Some("0.0000025".to_string()),
+                completion: Some("0.00001".to_string()),
+            }),
+        };
+        assert_eq!(valid.prompt_price_per_token(), Some(0.0000025));
+        assert_eq!(valid.completion_price_per_token(), Some(0.00001));
+
+        let invalid = OpenRouterModel {
+            id: "broken/model".to_string(),
+            name: "Broken".to_string(),
+            context_length: None,
+            pricing: Some(ModelPricing {
+                prompt: Some("-1.0".to_string()),
+                completion: Some("NaN".to_string()),
+            }),
+        };
+        assert_eq!(invalid.prompt_price_per_token(), None);
+        assert_eq!(invalid.completion_price_per_token(), None);
+
+        let inf = OpenRouterModel {
+            id: "inf/model".to_string(),
+            name: "Inf".to_string(),
+            context_length: None,
+            pricing: Some(ModelPricing {
+                prompt: Some("inf".to_string()),
+                completion: Some("0".to_string()),
+            }),
+        };
+        assert_eq!(inf.prompt_price_per_token(), None);
+        assert_eq!(inf.completion_price_per_token(), Some(0.0));
+    }
+
+    #[tokio::test]
+    async fn test_check_auxiliary_budget_gates_paid_subsystems() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = AgentState::new(Some(temp.path().to_path_buf())).unwrap();
+
+        // Within budget -> Ok(None)
+        state.budget_enforcer.lock_safe().set_hard_cap(Some(1.0));
+        assert_eq!(state.check_auxiliary_budget().await, Ok(None));
+
+        // Record spend exceeding hard cap
+        state
+            .metrics
+            .record_turn(
+                "openai/gpt-4o",
+                metrics::TokenUsage {
+                    prompt_tokens: 500_000,
+                    completion_tokens: 100_000,
+                    total_tokens: 600_000,
+                    cached_tokens: 0,
+                },
+                100,
+                Some(50),
+                None,
+                None,
+            )
+            .await;
+
+        // Hard cap without free fallback -> Err
+        state
+            .budget_enforcer
+            .lock_safe()
+            .set_fallback_to_free(false);
+        assert!(state.check_auxiliary_budget().await.is_err());
+
+        // Hard cap with free fallback -> Ok(Some(:free model))
+        state.budget_enforcer.lock_safe().set_fallback_to_free(true);
+        let res = state.check_auxiliary_budget().await.unwrap();
+        assert!(res.as_deref().unwrap_or("").ends_with(":free"));
     }
 }

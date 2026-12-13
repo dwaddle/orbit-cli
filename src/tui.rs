@@ -762,6 +762,49 @@ async fn submit_input(
         }
         app.auto_scroll = true;
         return Ok(());
+    } else if input == "/file" || input.starts_with("/file ") {
+        let path_str = input.strip_prefix("/file").unwrap_or("").trim();
+        if path_str.is_empty() {
+            state.history.push(crate::Message {
+                role: "system".to_string(),
+                content: "Usage: /file <path>".to_string(),
+            });
+        } else {
+            const MAX_TUI_ATTACH_BYTES: usize = 64 * 1024;
+            match crate::security::read_bounded_attached_file(
+                path_str,
+                &state.workspace_dir,
+                state.config.sandbox_mode,
+                &state.secret_redactor,
+                MAX_TUI_ATTACH_BYTES,
+            ) {
+                Ok((safe_path, body, truncated)) => {
+                    let suffix = if truncated {
+                        "\n... (truncated at 64 KiB)"
+                    } else {
+                        ""
+                    };
+                    state.history.push(crate::Message {
+                        role: "user".to_string(),
+                        content: format!(
+                            "Attached file `{}`:\n```\n{}{}\n```",
+                            safe_path.display(),
+                            body,
+                            suffix
+                        ),
+                    });
+                    app.status_message = format!("Attached {}", safe_path.display());
+                }
+                Err(e) => {
+                    state.history.push(crate::Message {
+                        role: "system".to_string(),
+                        content: format!("❌ Failed to attach '{}': {}", path_str, e),
+                    });
+                }
+            }
+        }
+        app.auto_scroll = true;
+        return Ok(());
     } else if input == "/help" {
         state.history.push(crate::Message {
             role: "system".to_string(),
@@ -802,6 +845,47 @@ async fn submit_input(
         }
     }
 
+    // Enforce session budget BEFORE pushing user prompt in TUI mode
+    let total_spent = state.metrics.total_cost().await;
+    let tui_verdict = state.budget_enforcer.lock_safe().evaluate(total_spent);
+    match tui_verdict {
+        crate::budget::BudgetVerdict::SoftCapWarning {
+            current,
+            limit,
+            pct,
+        } => {
+            app.status_message = format!(
+                "⚠️ Budget warning: ${:.4} / ${:.4} ({:.1}%)",
+                current, limit, pct
+            );
+        }
+        crate::budget::BudgetVerdict::HardCapExceeded {
+            current,
+            limit,
+            switch_to_free,
+            fallback_model,
+        } => {
+            if switch_to_free {
+                state.apply_budget_free_fallback(fallback_model.clone());
+                app.status_message = format!(
+                    "🔄 Budget cap reached (${:.4} >= ${:.4}); switched to {}",
+                    current, limit, fallback_model
+                );
+            } else {
+                state.history.push(crate::Message {
+                    role: "system".to_string(),
+                    content: format!(
+                        "🛑 BUDGET CAP EXCEEDED (${:.4} >= ${:.4}). Turn halted.",
+                        current, limit
+                    ),
+                });
+                app.auto_scroll = true;
+                return Ok(());
+            }
+        }
+        crate::budget::BudgetVerdict::Ok => {}
+    }
+
     let prompt_for_guard = input.clone();
     state.history.push(crate::Message {
         role: "user".to_string(),
@@ -817,7 +901,57 @@ async fn submit_input(
 
     const MAX_TUI_STEPS: usize = 8;
     let mut completed_turn = false;
-    for _step in 0..MAX_TUI_STEPS {
+    for step in 0..MAX_TUI_STEPS {
+        if step > 0 {
+            let spent = state.metrics.total_cost().await;
+            let step_verdict = state.budget_enforcer.lock_safe().evaluate(spent);
+            match step_verdict {
+                crate::budget::BudgetVerdict::SoftCapWarning {
+                    current,
+                    limit,
+                    pct,
+                } => {
+                    app.status_message = format!(
+                        "⚠️ Budget warning: ${:.4} / ${:.4} ({:.1}%)",
+                        current, limit, pct
+                    );
+                }
+                crate::budget::BudgetVerdict::HardCapExceeded {
+                    current,
+                    limit,
+                    switch_to_free,
+                    fallback_model,
+                } => {
+                    if switch_to_free {
+                        app.status_message = format!(
+                            "🔄 Budget cap reached mid-turn (${:.4} >= ${:.4}); switched to {}",
+                            current, limit, fallback_model
+                        );
+                        state.apply_budget_free_fallback(fallback_model);
+                    } else {
+                        let halt_msg = format!(
+                            "🛑 BUDGET CAP EXCEEDED mid-turn (${:.4} >= ${:.4}). Pausing loop.",
+                            current, limit
+                        );
+                        app.status_message = halt_msg.clone();
+                        if state
+                            .history
+                            .last()
+                            .map(|m| m.role == "user")
+                            .unwrap_or(false)
+                        {
+                            state.history.push(crate::Message {
+                                role: "assistant".to_string(),
+                                content: halt_msg,
+                            });
+                        }
+                        completed_turn = true;
+                        break;
+                    }
+                }
+                crate::budget::BudgetVerdict::Ok => {}
+            }
+        }
         let (turn_model, _) = state.resolve_turn_model();
         let active_limit = state.active_context_limit();
 
@@ -846,15 +980,31 @@ async fn submit_input(
             tokio::pin!(stream_fut);
 
             let mut res: Option<Result<String>> = None;
+            let mut preview_capped = false;
             let mut last_spin = std::time::Instant::now();
             let mut last_draw = std::time::Instant::now();
+            let mut ui_tick = tokio::time::interval(std::time::Duration::from_millis(30));
+            ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             while res.is_none() {
                 tokio::select! {
                     result = &mut stream_fut => {
                         res = Some(result);
                     }
                     Some(chunk) = rx.recv() => {
-                        app.streaming_reply.push_str(&chunk);
+                        const MAX_TUI_STREAM_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+                        if !preview_capped {
+                            let rem = MAX_TUI_STREAM_PREVIEW_BYTES
+                                .saturating_sub(app.streaming_reply.len());
+                            let slice = crate::security::truncate_utf8(&chunk, rem);
+                            app.streaming_reply.push_str(slice);
+                            if slice.len() < chunk.len()
+                                || app.streaming_reply.len() >= MAX_TUI_STREAM_PREVIEW_BYTES
+                            {
+                                app.streaming_reply
+                                    .push_str("\n... [preview truncated at 2 MiB limit]");
+                                preview_capped = true;
+                            }
+                        }
                         let now = std::time::Instant::now();
                         if now.duration_since(last_spin) >= std::time::Duration::from_millis(80) {
                             last_spin = now;
@@ -868,7 +1018,7 @@ async fn submit_input(
                             terminal.draw(|frame| render_ui(frame, app, &state))?;
                         }
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(30)) => {
+                    _ = ui_tick.tick() => {
                         let now = std::time::Instant::now();
                         if now.duration_since(last_spin) >= std::time::Duration::from_millis(80) {
                             last_spin = now;

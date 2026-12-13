@@ -700,10 +700,9 @@ pub async fn run_subagent_task_with_memory(
             if crate::routing::is_retryable_status(status.as_u16()) && idx + 1 < candidates.len() {
                 continue;
             }
-            let err = resp
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
+            let redactor = crate::security::SecretRedactor::default();
+            let err =
+                crate::routing::read_bounded_redacted_error(resp, &redactor, 16 * 1024, 2048).await;
             return Err(anyhow::anyhow!(
                 "OpenRouter API error (HTTP {}): {}",
                 status.as_u16(),

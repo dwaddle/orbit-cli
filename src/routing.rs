@@ -244,7 +244,14 @@ pub fn get_failover_candidates(
     primary_model: &str,
     configured_fallbacks: &[String],
 ) -> Vec<String> {
-    let mut candidates = vec![primary_model.trim().to_string()];
+    let primary = primary_model.trim().to_string();
+    // Explicit `:free` models (e.g., after budget-cap failover) must not silently escalate
+    // to paid fallback models.
+    if primary.to_ascii_lowercase().ends_with(":free") {
+        return vec![primary];
+    }
+
+    let mut candidates = vec![primary];
 
     for fb in configured_fallbacks {
         let trimmed = fb.trim().to_string();
@@ -262,6 +269,39 @@ pub fn is_retryable_status(status_code: u16) -> bool {
         status_code,
         429 | 500 | 502 | 503 | 504 | 520 | 521 | 522 | 524
     )
+}
+
+/// Reads at most `max_read_bytes` from an HTTP error response body (bounded by a 10s total
+/// deadline), redacts secrets first, and truncates the redacted output to `max_display_bytes`
+/// on a UTF-8 char boundary.
+pub async fn read_bounded_redacted_error(
+    resp: reqwest::Response,
+    redactor: &crate::security::SecretRedactor,
+    max_read_bytes: usize,
+    max_display_bytes: usize,
+) -> String {
+    use futures_util::StreamExt;
+
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(chunk_res) = stream.next().await {
+            let Ok(chunk) = chunk_res else { break };
+            let rem = max_read_bytes.saturating_sub(buf.len());
+            if rem == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+        }
+    })
+    .await;
+    let raw = if buf.is_empty() {
+        "Unknown error".to_string()
+    } else {
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+    let redacted = redactor.redact(&raw);
+    crate::security::truncate_utf8(&redacted, max_display_bytes).to_string()
 }
 
 #[cfg(test)]
@@ -438,5 +478,63 @@ mod tests {
         assert_eq!(uncached[0]["content"], "static rules\n\ndynamic scratchpad");
         assert!(uncached[0].get("cache_control").is_none());
         assert_eq!(uncached[1]["role"], "user");
+    }
+
+    #[test]
+    fn test_get_failover_candidates_suppresses_paid_fallbacks_for_free_model() {
+        let fallbacks = vec![
+            "anthropic/claude-sonnet-4.5".to_string(),
+            "openai/gpt-4o".to_string(),
+        ];
+        let free_candidates = get_failover_candidates("meta-llama/llama-3.3-70b:free", &fallbacks);
+        assert_eq!(free_candidates, vec!["meta-llama/llama-3.3-70b:free"]);
+
+        let paid_candidates = get_failover_candidates("google/gemini-2.5-flash", &fallbacks);
+        assert_eq!(
+            paid_candidates,
+            vec![
+                "google/gemini-2.5-flash",
+                "anthropic/claude-sonnet-4.5",
+                "openai/gpt-4o"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_bounded_redacted_error_bounds_and_redacts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = socket.read(&mut req_buf).await;
+            let body = format!(
+                "upstream failed with Bearer sk-secret_token_1234567890abcdef {}",
+                "x".repeat(4096)
+            );
+            let resp = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("http://{}/", addr))
+            .send()
+            .await
+            .unwrap();
+        let redactor = crate::security::SecretRedactor::default();
+        let err = read_bounded_redacted_error(resp, &redactor, 1024, 128).await;
+
+        server.await.unwrap();
+        assert!(err.len() <= 128);
+        assert!(!err.contains("sk-secret_token_1234567890abcdef"));
+        assert!(err.contains("[REDACTED_SECRET]"));
     }
 }

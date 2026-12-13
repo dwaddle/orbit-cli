@@ -382,31 +382,44 @@ async fn execute_tool_internal(
                     }
 
                     if state.config.adversarial_review_enabled && !state.config.api_key.is_empty() {
-                        if !quiet {
-                            println!("{}", "🛡️ Running automatic adversarial review...".dimmed());
-                        }
-                        match review::AdversarialReviewer::review_code(
-                            &path_display,
-                            &final_content,
-                            "Automatic post-write safety and regression review",
-                            &state.config.api_key,
-                        )
-                        .await
-                        {
-                            Ok(report) => {
+                        match state.check_auxiliary_budget().await {
+                            Err(msg) => {
                                 if !quiet {
-                                    println!("{}", review::format_review_banner(&report));
+                                    println!("{}", msg.yellow());
                                 }
-                                res.push_str(&format!(
-                                    "\n\n[ADVERSARIAL REVIEW: {} (Score: {}/100)]\n{}",
-                                    report.verdict.badge(),
-                                    report.score,
-                                    report.raw_response
-                                ));
                             }
-                            Err(e) => {
+                            Ok(model_override) => {
                                 if !quiet {
-                                    println!("Adversarial review warning: {}", e);
+                                    println!(
+                                        "{}",
+                                        "🛡️ Running automatic adversarial review...".dimmed()
+                                    );
+                                }
+                                match review::AdversarialReviewer::review_code_with_model(
+                                    &path_display,
+                                    &final_content,
+                                    "Automatic post-write safety and regression review",
+                                    &state.config.api_key,
+                                    model_override.as_deref(),
+                                )
+                                .await
+                                {
+                                    Ok(report) => {
+                                        if !quiet {
+                                            println!("{}", review::format_review_banner(&report));
+                                        }
+                                        res.push_str(&format!(
+                                            "\n\n[ADVERSARIAL REVIEW: {} (Score: {}/100)]\n{}",
+                                            report.verdict.badge(),
+                                            report.score,
+                                            report.raw_response
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        if !quiet {
+                                            println!("Adversarial review warning: {}", e);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -536,29 +549,42 @@ async fn execute_tool_internal(
 
                     // Optional Adversarial Review
                     if state.config.adversarial_review_enabled && !state.config.api_key.is_empty() {
-                        if let Ok(content) = fs::read_to_string(&patch_res.path) {
-                            match review::AdversarialReviewer::review_code(
-                                &patch_res.path,
-                                &content,
-                                "Automatic post-patch safety review",
-                                &state.config.api_key,
-                            )
-                            .await
-                            {
-                                Ok(report) => {
-                                    if !quiet {
-                                        println!("{}", review::format_review_banner(&report));
-                                    }
-                                    res.push_str(&format!(
-                                        "\n\n[ADVERSARIAL REVIEW: {} (Score: {}/100)]\n{}",
-                                        report.verdict.badge(),
-                                        report.score,
-                                        report.raw_response
-                                    ));
+                        match state.check_auxiliary_budget().await {
+                            Err(msg) => {
+                                if !quiet {
+                                    println!("{}", msg.yellow());
                                 }
-                                Err(e) => {
-                                    if !quiet {
-                                        println!("Adversarial review warning: {}", e);
+                            }
+                            Ok(model_override) => {
+                                if let Ok(content) = fs::read_to_string(&patch_res.path) {
+                                    match review::AdversarialReviewer::review_code_with_model(
+                                        &patch_res.path,
+                                        &content,
+                                        "Automatic post-patch safety review",
+                                        &state.config.api_key,
+                                        model_override.as_deref(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(report) => {
+                                            if !quiet {
+                                                println!(
+                                                    "{}",
+                                                    review::format_review_banner(&report)
+                                                );
+                                            }
+                                            res.push_str(&format!(
+                                                "\n\n[ADVERSARIAL REVIEW: {} (Score: {}/100)]\n{}",
+                                                report.verdict.badge(),
+                                                report.score,
+                                                report.raw_response
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            if !quiet {
+                                                println!("Adversarial review warning: {}", e);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -574,11 +600,16 @@ async fn execute_tool_internal(
             if spec.is_empty() {
                 "Error: Missing feature specification for tdd_cycle".to_string()
             } else {
+                let tdd_model = match state.check_auxiliary_budget().await {
+                    Ok(Some(free_model)) => free_model,
+                    Ok(None) => state.config.active_model.clone(),
+                    Err(msg) => return msg,
+                };
                 match tdd::TddOrchestrator::run_tdd_cycle(
                     spec,
                     &state.workspace_dir,
                     &state.config.api_key,
-                    &state.config.active_model,
+                    &tdd_model,
                 )
                 .await
                 {
@@ -616,11 +647,17 @@ async fn execute_tool_internal(
                 content = body.to_string();
             }
 
-            match review::AdversarialReviewer::review_code(
+            let model_override = match state.check_auxiliary_budget().await {
+                Ok(m) => m,
+                Err(msg) => return msg,
+            };
+
+            match review::AdversarialReviewer::review_code_with_model(
                 &target,
                 &content,
                 &context,
                 &state.config.api_key,
+                model_override.as_deref(),
             )
             .await
             {
@@ -642,7 +679,16 @@ async fn execute_tool_internal(
             };
 
             match maybe_dag {
-                Some(dag) => {
+                Some(mut dag) => {
+                    match state.check_auxiliary_budget().await {
+                        Ok(Some(free_model)) => {
+                            for node in &mut dag.nodes {
+                                node.model = free_model.clone();
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(msg) => return msg,
+                    }
                     let initial_insight_count =
                         { state.long_term_memory.lock_safe().insights.len() };
                     let rep_res = state
@@ -716,6 +762,14 @@ async fn execute_tool_internal(
 
             if prompt.is_empty() {
                 return "Error: Missing prompt for subagent".to_string();
+            }
+
+            match state.check_auxiliary_budget().await {
+                Ok(Some(free_model)) => {
+                    model = free_model;
+                }
+                Ok(None) => {}
+                Err(msg) => return msg,
             }
 
             let mem_injection = {
