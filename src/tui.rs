@@ -304,21 +304,43 @@ async fn submit_input(
                     ),
                 );
             }
-            let result_str = match cmd_builder.output() {
-                Ok(out) => {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    let code = out.status.code().unwrap_or(-1);
-                    let mut res = format!("$ {}\nExit Code: {}\n", shell_cmd, code);
-                    if !stdout.is_empty() {
-                        res.push_str(&format!("STDOUT:\n{}\n", stdout.trim_end()));
+            let run_res = tokio::task::spawn_blocking(move || {
+                crate::security::run_command_bounded(
+                    cmd_builder,
+                    std::time::Duration::from_secs(60),
+                    512 * 1024,
+                )
+            })
+            .await;
+            let result_str = match run_res {
+                Ok(Ok(out)) => {
+                    if out.timed_out {
+                        state.secret_redactor.redact(&format!(
+                            "$ {}\nExit Code: -1\nSTDERR:\nCommand timed out after 60s",
+                            shell_cmd
+                        ))
+                    } else {
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        let code = out.exit_code;
+                        let mut res = format!("$ {}\nExit Code: {}\n", shell_cmd, code);
+                        if !stdout.is_empty() {
+                            res.push_str(&format!("STDOUT:\n{}\n", stdout.trim_end()));
+                            if out.stdout_truncated {
+                                res.push_str("... (truncated at 512 KiB)\n");
+                            }
+                        }
+                        if !stderr.is_empty() {
+                            res.push_str(&format!("STDERR:\n{}\n", stderr.trim_end()));
+                            if out.stderr_truncated {
+                                res.push_str("... (truncated at 512 KiB)\n");
+                            }
+                        }
+                        state.secret_redactor.redact(&res)
                     }
-                    if !stderr.is_empty() {
-                        res.push_str(&format!("STDERR:\n{}\n", stderr.trim_end()));
-                    }
-                    state.secret_redactor.redact(&res)
                 }
-                Err(e) => format!("Failed to execute command: {}", e),
+                Ok(Err(e)) => format!("Failed to execute command: {}", e),
+                Err(e) => format!("Failed to join command task: {}", e),
             };
             state.history.push(crate::Message {
                 role: "system".to_string(),

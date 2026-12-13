@@ -85,14 +85,19 @@ impl DocFetcher {
                 let octets = ipv4.octets();
                 let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
                 let is_this_network = octets[0] == 0;
+                // RFC 2544 benchmarking (198.18.0.0/15) & RFC 1112 reserved Class E (240.0.0.0/4)
+                let is_benchmark = octets[0] == 198 && (octets[1] & 0xfe) == 18;
+                let is_reserved_e = octets[0] >= 240;
                 if ipv4.is_private()
                     || ipv4.is_link_local()
                     || ipv4.is_broadcast()
                     || is_cgnat
                     || is_this_network
+                    || is_benchmark
+                    || is_reserved_e
                 {
                     return Err(anyhow!(
-                        "SSRF Guard: Private, CGNAT, or link-local IPv4 address '{}' is blocked",
+                        "SSRF Guard: Private, CGNAT, reserved, or link-local IPv4 address '{}' is blocked",
                         ipv4
                     ));
                 }
@@ -103,22 +108,35 @@ impl DocFetcher {
                     return Self::check_ip_allowed(&IpAddr::V4(v4));
                 }
                 let seg = ipv6.segments();
-                // NAT64 well-known prefix 64:ff9b::/96 -> validate embedded IPv4
-                if seg[0] == 0x0064
-                    && seg[1] == 0xff9b
+                // NAT64 well-known (64:ff9b::/96) & local-use (64:ff9b:1::/48, RFC 8215)
+                if seg[0] == 0x0064 && seg[1] == 0xff9b {
+                    if seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+                        let embedded_v4 = std::net::Ipv4Addr::new(
+                            (seg[6] >> 8) as u8,
+                            (seg[6] & 0xff) as u8,
+                            (seg[7] >> 8) as u8,
+                            (seg[7] & 0xff) as u8,
+                        );
+                        return Self::check_ip_allowed(&IpAddr::V4(embedded_v4));
+                    }
+                    if seg[2] == 1 {
+                        return Err(anyhow!(
+                            "SSRF Guard: Local-use NAT64 IPv6 address '{}' is blocked",
+                            ipv6
+                        ));
+                    }
+                }
+                // IPv4-translated SIIT (::ffff:0:0:0/96, RFC 2765)
+                let is_ipv4_translated = seg[0] == 0
+                    && seg[1] == 0
                     && seg[2] == 0
                     && seg[3] == 0
-                    && seg[4] == 0
-                    && seg[5] == 0
-                {
-                    let embedded_v4 = std::net::Ipv4Addr::new(
-                        (seg[6] >> 8) as u8,
-                        (seg[6] & 0xff) as u8,
-                        (seg[7] >> 8) as u8,
-                        (seg[7] & 0xff) as u8,
-                    );
-                    return Self::check_ip_allowed(&IpAddr::V4(embedded_v4));
-                }
+                    && seg[4] == 0xffff
+                    && seg[5] == 0;
+                // Discard-only (100::/64, RFC 6666), benchmarking (2001:2::/48), documentation (2001:db8::/32)
+                let is_discard = seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0;
+                let is_benchmark_v6 = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0;
+                let is_doc_v6 = seg[0] == 0x2001 && seg[1] == 0x0db8;
                 // Block 6to4 (2002::/16), Teredo (2001:0000::/32), unique-local (fc00::/7),
                 // link-local (fe80::/10), and deprecated site-local (fec0::/10)
                 let is_6to4 = seg[0] == 0x2002;
@@ -126,9 +144,18 @@ impl DocFetcher {
                 let is_ula = (seg[0] & 0xfe00) == 0xfc00;
                 let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
                 let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
-                if is_6to4 || is_teredo || is_ula || is_link_local || is_site_local {
+                if is_ipv4_translated
+                    || is_discard
+                    || is_benchmark_v6
+                    || is_doc_v6
+                    || is_6to4
+                    || is_teredo
+                    || is_ula
+                    || is_link_local
+                    || is_site_local
+                {
                     return Err(anyhow!(
-                        "SSRF Guard: Private, transition, or link-local IPv6 address '{}' is blocked",
+                        "SSRF Guard: Private, reserved, transition, or link-local IPv6 address '{}' is blocked",
                         ipv6
                     ));
                 }
@@ -152,6 +179,7 @@ impl DocFetcher {
             let mut builder = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .user_agent("Orbit-Agent/0.2.0")
+                .no_proxy()
                 .redirect(reqwest::redirect::Policy::none());
 
             // Pin resolved addresses for every hop to prevent TTL=0 DNS rebinding
@@ -320,9 +348,15 @@ mod tests {
         assert!(DocFetcher::validate_url_safe("http://[2001:0::1]/").is_err());
         assert!(DocFetcher::validate_url_safe("http://[fec0::1]/").is_err());
 
-        // CGNAT and 0.0.0.0/8
+        // CGNAT, 0.0.0.0/8, benchmarking (198.18/15), Class E (240/4), and extra IPv6 reserved ranges
         assert!(DocFetcher::validate_url_safe("http://100.64.0.1/").is_err());
         assert!(DocFetcher::validate_url_safe("http://0.0.0.1/").is_err());
+        assert!(DocFetcher::validate_url_safe("http://198.18.0.1/").is_err());
+        assert!(DocFetcher::validate_url_safe("http://240.0.0.1/").is_err());
+        assert!(DocFetcher::validate_url_safe("http://[64:ff9b:1::127.0.0.1]/").is_err());
+        assert!(DocFetcher::validate_url_safe("http://[::ffff:0:127.0.0.1]/").is_err());
+        assert!(DocFetcher::validate_url_safe("http://[100::1]/").is_err());
+        assert!(DocFetcher::validate_url_safe("http://[2001:db8::1]/").is_err());
 
         // Valid external public IP
         assert!(DocFetcher::validate_url_safe("https://1.1.1.1/").is_ok());

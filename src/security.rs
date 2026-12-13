@@ -229,7 +229,10 @@ impl WorkspaceSandbox {
         // Determine effective root boundary
         let (boundary_root, boundary_name) = match mode {
             SandboxMode::User => {
-                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/home"));
+                let home = dirs::home_dir().ok_or_else(|| {
+                    "Access denied: cannot determine user home directory for User sandbox mode."
+                        .to_string()
+                })?;
                 (home, "user home boundary")
             }
             _ => (workspace_root.to_path_buf(), "workspace boundary"),
@@ -347,14 +350,25 @@ impl WorkspaceSandbox {
             );
         }
 
-        let raw_tokens: Vec<&str> = lower.split_whitespace().collect();
+        // Normalize shell separators so `;cd /etc`, `&&cd /etc`, `(cd /etc)`, or `"$HOME"/.ssh`
+        // cannot hide behind glued punctuation or inline quotes.
+        let normalized: String = lower
+            .chars()
+            .map(|c| match c {
+                ';' | '&' | '|' | '(' | ')' | '`' | '<' | '>' => ' ',
+                _ => c,
+            })
+            .collect();
+        let raw_tokens: Vec<String> = normalized
+            .split_whitespace()
+            .map(|t| t.replace(['\'', '"', '\\'], ""))
+            .filter(|t| !t.is_empty())
+            .collect();
 
         // 2. Guard against cd/pushd navigation outside workspace (skipping flags like -P, -L, --)
-        for (i, raw_token) in raw_tokens.iter().enumerate() {
-            let unquoted_token = raw_token.trim_matches(|c| c == '\'' || c == '"');
-            if unquoted_token == "cd" || unquoted_token == "pushd" {
-                for arg_token in raw_tokens.iter().skip(i + 1) {
-                    let target = arg_token.trim_matches(|c| c == '\'' || c == '"');
+        for (i, token) in raw_tokens.iter().enumerate() {
+            if token == "cd" || token == "pushd" {
+                for target in raw_tokens.iter().skip(i + 1) {
                     if target == "--" || target.starts_with('-') {
                         continue;
                     }
@@ -367,7 +381,7 @@ impl WorkspaceSandbox {
                     {
                         return Err(format!(
                             "Strict sandbox prohibits directory navigation outside workspace via '{} {}'.",
-                            unquoted_token, target
+                            token, target
                         ));
                     }
                     break;
@@ -386,22 +400,37 @@ impl WorkspaceSandbox {
             "~/.ssh".to_string(),
             "~/.gnupg".to_string(),
             "~/.aws".to_string(),
+            "~/.config/openrouter".to_string(),
+            "~/.netrc".to_string(),
+            "~/.git-credentials".to_string(),
             "$home/.ssh".to_string(),
             "$home/.aws".to_string(),
             "$home/.gnupg".to_string(),
+            "$home/.config/openrouter".to_string(),
+            "$home/.netrc".to_string(),
+            "$home/.git-credentials".to_string(),
             "${home}/.ssh".to_string(),
             "${home}/.aws".to_string(),
             "${home}/.gnupg".to_string(),
+            "${home}/.config/openrouter".to_string(),
+            "${home}/.netrc".to_string(),
+            "${home}/.git-credentials".to_string(),
         ];
         if let Some(home) = dirs::home_dir() {
             let home_lower = home.to_string_lossy().to_lowercase();
-            sensitive.push(format!("{}/.ssh", home_lower));
-            sensitive.push(format!("{}/.aws", home_lower));
-            sensitive.push(format!("{}/.gnupg", home_lower));
+            for rel in [
+                ".ssh",
+                ".aws",
+                ".gnupg",
+                ".config/openrouter",
+                ".netrc",
+                ".git-credentials",
+            ] {
+                sensitive.push(format!("{}/{}", home_lower, rel));
+            }
         }
 
-        for raw_token in &raw_tokens {
-            let token = raw_token.trim_matches(|c| c == '\'' || c == '"');
+        for token in &raw_tokens {
             for target in &sensitive {
                 if token.starts_with(target)
                     || token.contains(&format!("{}/", target))
@@ -461,6 +490,181 @@ pub fn scrub_sensitive_env(cmd: &mut std::process::Command) {
     }
 }
 
+/// Result of executing a child process with timeout, null stdin, and bounded output draining.
+#[derive(Debug, Clone)]
+pub struct BoundedCommandOutput {
+    pub exit_code: i32,
+    pub success: bool,
+    pub timed_out: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+fn spawn_bounded_pipe_drainer<R: std::io::Read + Send + 'static>(
+    mut pipe: R,
+    max_bytes: usize,
+) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut truncated = false;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = max_bytes.saturating_sub(kept.len());
+                    if remaining > 0 {
+                        let to_copy = n.min(remaining);
+                        kept.extend_from_slice(&chunk[..to_copy]);
+                        if n > to_copy {
+                            truncated = true;
+                        }
+                    } else {
+                        // Keep draining to EOF so the child never hits SIGPIPE / BrokenPipe
+                        truncated = true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send((kept, truncated));
+    });
+    rx
+}
+
+fn kill_process_group_and_reap(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pgid = child.id();
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{}", pgid)])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn format_timeout_msg(timeout: std::time::Duration) -> String {
+    if timeout.as_secs() >= 1 && timeout.subsec_millis() == 0 {
+        format!("Command timed out after {}s", timeout.as_secs())
+    } else {
+        format!("Command timed out after {}ms", timeout.as_millis())
+    }
+}
+
+/// Executes `cmd` safely with `Stdio::null()` stdin, process-group timeout termination,
+/// and concurrent bounded stdout/stderr draining (no pipe-buffer deadlock, no SIGPIPE,
+/// and bounded even if a backgrounded grandchild keeps stdout/stderr open).
+pub fn run_command_bounded(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+    max_output_bytes: usize,
+) -> std::io::Result<BoundedCommandOutput> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let start = std::time::Instant::now();
+    let mut child = cmd.spawn()?;
+
+    let stdout_rx = child
+        .stdout
+        .take()
+        .map(|p| spawn_bounded_pipe_drainer(p, max_output_bytes));
+    let stderr_rx = child
+        .stderr
+        .take()
+        .map(|p| spawn_bounded_pipe_drainer(p, max_output_bytes));
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {}
+            Err(e) => {
+                kill_process_group_and_reap(&mut child);
+                return Err(e);
+            }
+        }
+        if start.elapsed() >= timeout {
+            kill_process_group_and_reap(&mut child);
+            return Ok(BoundedCommandOutput {
+                exit_code: -1,
+                success: false,
+                timed_out: true,
+                stdout: Vec::new(),
+                stderr: format_timeout_msg(timeout).into_bytes(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+
+    // Wait for pipe drainers within the remaining timeout budget so a backgrounded
+    // grandchild holding stdout/stderr open cannot bypass `timeout`.
+    let recv_within_budget =
+        |rx_opt: Option<std::sync::mpsc::Receiver<(Vec<u8>, bool)>>| -> Option<(Vec<u8>, bool)> {
+            let Some(rx) = rx_opt else {
+                return Some((Vec::new(), false));
+            };
+            let rem = timeout.saturating_sub(start.elapsed());
+            match rx.recv_timeout(rem) {
+                Ok(v) => Some(v),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some((Vec::new(), false)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            }
+        };
+
+    let Some((stdout, stdout_truncated)) = recv_within_budget(stdout_rx) else {
+        kill_process_group_and_reap(&mut child);
+        return Ok(BoundedCommandOutput {
+            exit_code: -1,
+            success: false,
+            timed_out: true,
+            stdout: Vec::new(),
+            stderr: format_timeout_msg(timeout).into_bytes(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        });
+    };
+
+    let Some((stderr, stderr_truncated)) = recv_within_budget(stderr_rx) else {
+        kill_process_group_and_reap(&mut child);
+        return Ok(BoundedCommandOutput {
+            exit_code: -1,
+            success: false,
+            timed_out: true,
+            stdout: Vec::new(),
+            stderr: format_timeout_msg(timeout).into_bytes(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        });
+    };
+
+    Ok(BoundedCommandOutput {
+        exit_code: status.code().unwrap_or(-1),
+        success: status.success(),
+        timed_out: false,
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+    })
+}
+
 pub struct SecretRedactor {
     patterns: Vec<Regex>,
 }
@@ -468,15 +672,20 @@ pub struct SecretRedactor {
 impl Default for SecretRedactor {
     fn default() -> Self {
         let patterns = vec![
-            Regex::new(r"(?i)(Bearer\s+)[a-zA-Z0-9_\-\.]{20,}").unwrap(),
+            Regex::new(r"(?i)(Bearer\s+)[a-zA-Z0-9_\-\./+=]{20,}").unwrap(),
             Regex::new(r"(^|[^a-zA-Z0-9])sk-or-v1-[a-zA-Z0-9]{20,}").unwrap(),
             Regex::new(r"(^|[^a-zA-Z0-9])sk-[a-zA-Z0-9_\-]{20,}").unwrap(),
             Regex::new(r"ghp_[a-zA-Z0-9]{20,}").unwrap(),
             Regex::new(r"gho_[a-zA-Z0-9]{20,}").unwrap(),
             Regex::new(r"github_pat_[a-zA-Z0-9_]{22,}").unwrap(),
             Regex::new(r"AKIA[0-9A-Z]{16}").unwrap(),
-            Regex::new(r#"(?i)(api[_-]?key\s*[:=]\s*['"]?)[a-zA-Z0-9_-]{20,}['"]?"#).unwrap(),
-            Regex::new(r#"(?i)(token\s*[:=]\s*['"]?)[a-zA-Z0-9_-]{20,}['"]?"#).unwrap(),
+            Regex::new(r"AIza[0-9A-Za-z_\-]{35}").unwrap(),
+            Regex::new(r#"(?i)(api[_-]?key\s*[:=]\s*['"]?)[a-zA-Z0-9_\-/+=]{20,}['"]?"#).unwrap(),
+            Regex::new(
+                r#"(?i)(secret(?:[_-]?access)?[_-]?key\s*[:=]\s*['"]?)[a-zA-Z0-9_\-/+=]{16,}['"]?"#,
+            )
+            .unwrap(),
+            Regex::new(r#"(?i)(token\s*[:=]\s*['"]?)[a-zA-Z0-9_\-/+=]{20,}['"]?"#).unwrap(),
         ];
         Self { patterns }
     }
@@ -492,7 +701,9 @@ impl SecretRedactor {
             || lower.contains("gho_")
             || lower.contains("github_pat_")
             || input.contains("AKIA")
+            || input.contains("AIza")
             || lower.contains("key")
+            || lower.contains("secret")
             || lower.contains("token");
 
         if !might_contain_secret {
@@ -779,5 +990,66 @@ mod tests {
             .is_err(),
             "Trailing '/.' dangling symlink escape must be blocked"
         );
+    }
+
+    #[test]
+    fn test_validate_command_blocks_glued_separators_and_openrouter_config() {
+        assert!(WorkspaceSandbox::validate_command(";cd /etc", SandboxMode::Strict).is_err());
+        assert!(WorkspaceSandbox::validate_command(
+            "cat \"$HOME\"/.ssh/id_rsa",
+            SandboxMode::Strict
+        )
+        .is_err());
+        assert!(WorkspaceSandbox::validate_command(
+            "cat ~/.config/openrouter/config.json",
+            SandboxMode::Strict
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_secret_redactor_covers_aws_secret_gemini_and_jwt() {
+        let r = SecretRedactor::default();
+        let aws = r.redact("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+        assert!(!aws.contains("wJalrXUtnFEMI"));
+        let gemini = r.redact("key=AIzaSyA1234567890abcdefghijklmnopqrstuvw");
+        assert!(!gemini.contains("AIzaSy"));
+        let bearer = r.redact("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9+abc/def==");
+        assert!(!bearer.contains("eyJhbGci"));
+    }
+
+    #[test]
+    fn test_run_command_bounded_drains_large_output_without_sigpipe_and_enforces_timeout() {
+        // Large output (> max_bytes=1024) must still exit 0 (no SIGPIPE false failure)
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "head -c 20000 /dev/zero | tr '\\0' 'a'"]);
+        let out = run_command_bounded(cmd, std::time::Duration::from_secs(5), 1024).unwrap();
+        assert!(out.success);
+        assert!(!out.timed_out);
+        assert_eq!(out.stdout.len(), 1024);
+        assert!(out.stdout_truncated);
+
+        // Timeout must terminate hanging command cleanly
+        let mut hang = std::process::Command::new("sh");
+        hang.args(["-c", "sleep 10"]);
+        let timed = run_command_bounded(hang, std::time::Duration::from_millis(150), 1024).unwrap();
+        assert!(timed.timed_out);
+        assert!(!timed.success);
+        assert!(String::from_utf8_lossy(&timed.stderr).contains("150ms"));
+
+        // Backgrounded grandchild holding stdout open must still respect timeout
+        let mut bg = std::process::Command::new("sh");
+        bg.args(["-c", "sleep 10 &"]);
+        let bg_out = run_command_bounded(bg, std::time::Duration::from_millis(200), 1024).unwrap();
+        assert!(bg_out.timed_out);
+        assert!(!bg_out.success);
+
+        // max_output_bytes == 0 must drain cleanly without SIGPIPE or panic
+        let mut zero_cap = std::process::Command::new("sh");
+        zero_cap.args(["-c", "printf 'hello world'"]);
+        let z_out = run_command_bounded(zero_cap, std::time::Duration::from_secs(5), 0).unwrap();
+        assert!(z_out.success);
+        assert!(z_out.stdout.is_empty());
+        assert!(z_out.stdout_truncated);
     }
 }

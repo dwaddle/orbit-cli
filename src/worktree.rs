@@ -3,7 +3,19 @@ use colored::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static SANDBOX_SEQ: AtomicU64 = AtomicU64::new(1);
+const WORKTREE_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+const WORKTREE_MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+fn worktree_git_cmd(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir);
+    crate::security::scrub_sensitive_env(&mut cmd);
+    cmd
+}
 
 #[derive(Debug, Clone)]
 pub struct WorktreeSandbox {
@@ -37,23 +49,27 @@ impl WorktreeSandbox {
             clean_task
         };
 
-        let id = format!("{}_{}", task_slug, ts);
+        let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{}_{}_{}", task_slug, ts, seq);
         let branch = format!("orbit-sandbox-{}", id);
         let sandboxes_dir = repo_root.join(".git").join("orbit-sandboxes");
         fs::create_dir_all(&sandboxes_dir)?;
         let path = sandboxes_dir.join(&id);
 
-        let output = Command::new("git")
-            .arg("worktree")
+        let mut cmd = worktree_git_cmd(repo_root);
+        cmd.arg("worktree")
             .arg("add")
             .arg("-b")
             .arg(&branch)
             .arg(&path)
-            .arg("HEAD")
-            .current_dir(repo_root)
-            .output()?;
+            .arg("HEAD");
+        let output = crate::security::run_command_bounded(
+            cmd,
+            WORKTREE_GIT_TIMEOUT,
+            WORKTREE_MAX_OUTPUT_BYTES,
+        )?;
 
-        if !output.status.success() {
+        if !output.success {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(anyhow!("Failed to create git worktree: {}", stderr));
         }
@@ -68,15 +84,26 @@ impl WorktreeSandbox {
     }
 
     pub fn diff(&self) -> Result<String> {
-        let output = Command::new("git")
-            .arg("diff")
-            .arg("HEAD")
-            .current_dir(&self.path)
-            .output()?;
+        let mut cmd = worktree_git_cmd(&self.path);
+        cmd.arg("diff")
+            .arg("--no-ext-diff")
+            .arg("--no-textconv")
+            .arg("HEAD");
+        let output = crate::security::run_command_bounded(
+            cmd,
+            WORKTREE_GIT_TIMEOUT,
+            WORKTREE_MAX_OUTPUT_BYTES,
+        )?;
 
-        if !output.status.success() {
+        if !output.success {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(anyhow!("Failed to run git diff in sandbox: {}", stderr));
+        }
+        if output.stdout_truncated {
+            return Err(anyhow!(
+                "Sandbox diff exceeded maximum size ({} bytes); refusing to return truncated patch",
+                WORKTREE_MAX_OUTPUT_BYTES
+            ));
         }
 
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
@@ -89,18 +116,22 @@ impl WorktreeSandbox {
         }
 
         // Try applying git diff directly to repo_root
-        let mut child = Command::new("git")
-            .arg("apply")
+        let mut cmd = worktree_git_cmd(&self.repo_root);
+        cmd.arg("apply")
             .arg("--whitespace=nowarn")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .current_dir(&self.repo_root)
-            .spawn()?;
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn()?;
 
+        // Always collect wait_with_output even if stdin write hits EPIPE so we never leak a zombie
+        // or lose git's stderr diagnostic.
+        let mut write_err = None;
         if let Some(mut stdin) = child.stdin.take() {
             use std::io::Write;
-            stdin.write_all(diff_content.as_bytes())?;
+            if let Err(e) = stdin.write_all(diff_content.as_bytes()) {
+                write_err = Some(e);
+            }
         }
 
         let output = child.wait_with_output()?;
@@ -108,8 +139,11 @@ impl WorktreeSandbox {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(anyhow!(
                 "Failed to apply sandbox diff to main workspace: {}",
-                stderr
+                stderr.trim()
             ));
+        }
+        if let Some(e) = write_err {
+            return Err(anyhow!("Failed writing diff to git apply stdin: {}", e));
         }
 
         Ok(format!(
@@ -120,13 +154,14 @@ impl WorktreeSandbox {
 
     pub fn discard(&self) -> Result<()> {
         if self.path.exists() {
-            let wt_out = Command::new("git")
+            let mut wt_cmd = worktree_git_cmd(&self.repo_root);
+            wt_cmd
                 .arg("worktree")
                 .arg("remove")
                 .arg("--force")
-                .arg(&self.path)
-                .current_dir(&self.repo_root)
-                .output();
+                .arg(&self.path);
+            let wt_out =
+                crate::security::run_command_bounded(wt_cmd, WORKTREE_GIT_TIMEOUT, 64 * 1024);
 
             if self.path.exists() {
                 fs::remove_dir_all(&self.path).map_err(|e| {
@@ -139,16 +174,22 @@ impl WorktreeSandbox {
                         e
                     )
                 })?;
+                // Prune stale worktree metadata so `git branch -D` succeeds cleanly
+                let mut prune_cmd = worktree_git_cmd(&self.repo_root);
+                prune_cmd.args(["worktree", "prune"]);
+                let _ = crate::security::run_command_bounded(
+                    prune_cmd,
+                    WORKTREE_GIT_TIMEOUT,
+                    64 * 1024,
+                );
             }
         }
 
-        let branch_out = Command::new("git")
-            .arg("branch")
-            .arg("-D")
-            .arg(&self.branch)
-            .current_dir(&self.repo_root)
-            .output()?;
-        if !branch_out.status.success() {
+        let mut branch_cmd = worktree_git_cmd(&self.repo_root);
+        branch_cmd.arg("branch").arg("-D").arg(&self.branch);
+        let branch_out =
+            crate::security::run_command_bounded(branch_cmd, WORKTREE_GIT_TIMEOUT, 64 * 1024)?;
+        if !branch_out.success {
             let stderr = String::from_utf8_lossy(&branch_out.stderr);
             if !stderr.contains("not found") {
                 return Err(anyhow!(
@@ -164,14 +205,11 @@ impl WorktreeSandbox {
 }
 
 pub fn get_repo_root(dir: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
-        .arg("rev-parse")
-        .arg("--show-toplevel")
-        .current_dir(dir)
-        .output()
-        .ok()?;
+    let mut cmd = worktree_git_cmd(dir);
+    cmd.arg("rev-parse").arg("--show-toplevel");
+    let output = crate::security::run_command_bounded(cmd, WORKTREE_GIT_TIMEOUT, 4096).ok()?;
 
-    if output.status.success() {
+    if output.success {
         let path_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if !path_str.is_empty() {
             return Some(PathBuf::from(path_str));

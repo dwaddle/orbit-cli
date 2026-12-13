@@ -355,6 +355,7 @@ pub trait FitnessEvaluator {
 pub struct CommandFitnessEvaluator {
     pub target_command: String,
     pub workspace: std::path::PathBuf,
+    direct_cmd: Option<(String, Vec<String>)>,
 }
 
 impl CommandFitnessEvaluator {
@@ -362,6 +363,21 @@ impl CommandFitnessEvaluator {
         Self {
             target_command: target_command.into(),
             workspace: workspace.as_ref().to_path_buf(),
+            direct_cmd: None,
+        }
+    }
+
+    pub fn new_direct(
+        program: impl Into<String>,
+        args: Vec<String>,
+        workspace: impl AsRef<Path>,
+    ) -> Self {
+        let prog = program.into();
+        let display_cmd = format!("{} {}", prog, args.join(" "));
+        Self {
+            target_command: display_cmd,
+            workspace: workspace.as_ref().to_path_buf(),
+            direct_cmd: Some((prog, args)),
         }
     }
 }
@@ -370,91 +386,38 @@ impl FitnessEvaluator for CommandFitnessEvaluator {
     fn evaluate(&self, chromosome: &Chromosome) -> Result<EvaluationResult> {
         let payload = serde_json::to_string(&chromosome.to_json_args())?;
         let start = Instant::now();
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(&self.target_command)
-            .env("ORBIT_FUZZ_INPUT", &payload)
-            .current_dir(&self.workspace)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
+        let mut cmd = match &self.direct_cmd {
+            Some((prog, args)) => {
+                let mut c = Command::new(prog);
+                c.args(args);
+                c
+            }
+            None => {
+                let mut c = Command::new("sh");
+                c.arg("-c").arg(&self.target_command);
+                c
+            }
+        };
+        cmd.env("ORBIT_FUZZ_INPUT", &payload)
+            .current_dir(&self.workspace);
         crate::security::scrub_sensitive_env(&mut cmd);
-        let mut child = cmd.spawn()?;
-        // Drain stdout/stderr concurrently on bounded reader threads to prevent 64 KiB pipe-buffer deadlocks
-        const MAX_CHILD_OUTPUT_BYTES: u64 = 1024 * 1024;
-        let stdout_handle = child.stdout.take().map(|mut pipe| {
-            std::thread::spawn(move || {
-                use std::io::Read;
-                let mut buf = Vec::new();
-                let _ = pipe
-                    .by_ref()
-                    .take(MAX_CHILD_OUTPUT_BYTES)
-                    .read_to_end(&mut buf);
-                buf
-            })
-        });
-        let stderr_handle = child.stderr.take().map(|mut pipe| {
-            std::thread::spawn(move || {
-                use std::io::Read;
-                let mut buf = Vec::new();
-                let _ = pipe
-                    .by_ref()
-                    .take(MAX_CHILD_OUTPUT_BYTES)
-                    .read_to_end(&mut buf);
-                buf
-            })
-        });
 
+        const MAX_CHILD_OUTPUT_BYTES: usize = 1024 * 1024;
         let timeout = std::time::Duration::from_secs(15);
-        let status = loop {
-            if let Some(st) = child.try_wait()? {
-                break st;
-            }
-            if start.elapsed() >= timeout {
-                #[cfg(unix)]
-                {
-                    let pgid = child.id();
-                    let _ = Command::new("kill")
-                        .args(["-KILL", &format!("-{}", pgid)])
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status();
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                // Detach reader threads on timeout so an unkilled grandchild cannot block return
-                drop(stdout_handle);
-                drop(stderr_handle);
-                return Ok(EvaluationResult {
-                    covered_branches: BTreeSet::from(["timeout".to_string()]),
-                    runtime_us: start.elapsed().as_micros().max(1) as u64,
-                    crashed_or_failed: true,
-                    diagnostic: Some("Evaluation timed out after 15s".to_string()),
-                });
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
-        let stdout_bytes = stdout_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let stderr_bytes = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let output = std::process::Output {
-            status,
-            stdout: stdout_bytes,
-            stderr: stderr_bytes,
-        };
+        let bounded = crate::security::run_command_bounded(cmd, timeout, MAX_CHILD_OUTPUT_BYTES)?;
         let runtime_us = start.elapsed().as_micros().max(1) as u64;
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        if bounded.timed_out {
+            return Ok(EvaluationResult {
+                covered_branches: BTreeSet::from(["timeout".to_string()]),
+                runtime_us,
+                crashed_or_failed: true,
+                diagnostic: Some("Evaluation timed out after 15s".to_string()),
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&bounded.stdout);
+        let stderr = String::from_utf8_lossy(&bounded.stderr);
         let mut branches = BTreeSet::new();
 
         // Parse explicit `BRANCH:<id>` markers if emitted by instrumented harness
@@ -469,7 +432,7 @@ impl FitnessEvaluator for CommandFitnessEvaluator {
 
         // Fallback behavioral fingerprint when no explicit branch markers are emitted
         if branches.is_empty() {
-            let code = output.status.code().unwrap_or(-1);
+            let code = bounded.exit_code;
             branches.insert(format!("exit:{}", code));
             if let Some(first_err) = stderr.lines().find(|l| !l.trim().is_empty()) {
                 branches.insert(format!(
@@ -479,7 +442,7 @@ impl FitnessEvaluator for CommandFitnessEvaluator {
             }
         }
 
-        let crashed_or_failed = !output.status.success();
+        let crashed_or_failed = !bounded.success;
         let diagnostic = if crashed_or_failed {
             Some(stderr.trim().chars().take(240).collect())
         } else {
@@ -955,17 +918,29 @@ pub fn run_evolve_session(
     command: Option<&str>,
     config: GeneticConfig,
 ) -> Result<EvolutionReport> {
-    let fn_filter = target.split(':').next_back().unwrap_or(target);
-    if fn_filter.starts_with('-') {
+    let fn_filter = target.split(':').next_back().unwrap_or(target).trim();
+    if fn_filter.is_empty()
+        || fn_filter.starts_with('-')
+        || !fn_filter
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
         return Err(anyhow!("Invalid fuzz target filter '{}'", fn_filter));
     }
     let seeds = infer_seeds_from_target(workspace, target);
-    let cmd = command
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("cargo test --quiet -- {}", fn_filter));
-    let evaluator = CommandFitnessEvaluator::new(cmd, workspace);
+    let evaluator = match command.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom_cmd) => CommandFitnessEvaluator::new(custom_cmd, workspace),
+        None => CommandFitnessEvaluator::new_direct(
+            "cargo",
+            vec![
+                "test".to_string(),
+                "--quiet".to_string(),
+                "--".to_string(),
+                fn_filter.to_string(),
+            ],
+            workspace,
+        ),
+    };
     let mut engine = GeneticTestEngine::new(config);
     engine.evolve(target, seeds, &evaluator)
 }
@@ -1163,5 +1138,13 @@ mod tests {
                 assert!(s.len() <= MAX_TEXT_LEN);
             }
         }
+    }
+
+    #[test]
+    fn test_run_evolve_session_rejects_shell_injection_in_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = GeneticConfig::default();
+        assert!(run_evolve_session(temp.path(), "foo;id", None, cfg.clone()).is_err());
+        assert!(run_evolve_session(temp.path(), "src/a.rs:$(whoami)", None, cfg).is_err());
     }
 }

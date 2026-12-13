@@ -2,6 +2,10 @@ use anyhow::{anyhow, Result};
 use colored::Colorize;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
+
+const CI_GH_TIMEOUT: Duration = Duration::from_secs(30);
+const CI_GH_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CiRunEntry {
@@ -27,19 +31,27 @@ pub struct CiTriageManager;
 
 impl CiTriageManager {
     pub fn list_runs(workspace: &Path, limit: usize) -> Result<Vec<CiRunEntry>> {
-        let output = Command::new("gh")
-            .args([
-                "run",
-                "list",
-                "--limit",
-                &limit.to_string(),
-                "--json",
-                "databaseId,status,conclusion,name,headBranch,headSha",
-            ])
-            .current_dir(workspace)
-            .output()?;
+        let bounded_limit = limit.clamp(1, 200);
+        let mut cmd = Command::new("gh");
+        cmd.args([
+            "run",
+            "list",
+            "--limit",
+            &bounded_limit.to_string(),
+            "--json",
+            "databaseId,status,conclusion,name,headBranch,headSha",
+        ])
+        .current_dir(workspace);
+        let output =
+            crate::security::run_command_bounded(cmd, CI_GH_TIMEOUT, CI_GH_MAX_OUTPUT_BYTES)?;
 
-        if !output.status.success() {
+        if output.timed_out {
+            return Err(anyhow!(
+                "gh run list timed out after {}s",
+                CI_GH_TIMEOUT.as_secs()
+            ));
+        }
+        if !output.success {
             return Err(anyhow!(
                 "Failed to run gh run list: {}",
                 String::from_utf8_lossy(&output.stderr)
@@ -78,16 +90,30 @@ impl CiTriageManager {
         cmd.current_dir(workspace);
 
         if let Some(id) = run_id {
-            cmd.args(["run", "view", id, "--log-failed"]);
+            let trimmed = id.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(anyhow!(
+                    "Invalid CI run ID '{}': expected numeric workflow run ID",
+                    id
+                ));
+            }
+            cmd.args(["run", "view", "--log-failed", "--", trimmed]);
         } else {
             cmd.args(["run", "view", "--log-failed"]);
         }
 
-        let output = cmd.output()?;
+        let output =
+            crate::security::run_command_bounded(cmd, CI_GH_TIMEOUT, CI_GH_MAX_OUTPUT_BYTES)?;
+        if output.timed_out {
+            return Err(anyhow!(
+                "gh run view timed out after {}s",
+                CI_GH_TIMEOUT.as_secs()
+            ));
+        }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        if !output.status.success() && stdout.is_empty() {
+        if !output.success && stdout.is_empty() {
             return Err(anyhow!("Failed to fetch CI failure log: {}", stderr.trim()));
         }
 
@@ -186,5 +212,14 @@ mod tests {
         assert!(errors[0].contains("error[E0308]"));
         assert!(errors[1].contains("FAILED"));
         assert!(errors[2].contains("panicked"));
+    }
+
+    #[test]
+    fn test_triage_failure_rejects_non_numeric_run_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let err1 = CiTriageManager::triage_failure(temp.path(), Some("--web")).unwrap_err();
+        assert!(err1.to_string().contains("Invalid CI run ID"));
+        let err2 = CiTriageManager::triage_failure(temp.path(), Some("123;id")).unwrap_err();
+        assert!(err2.to_string().contains("Invalid CI run ID"));
     }
 }

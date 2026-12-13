@@ -1,27 +1,26 @@
 use anyhow::{anyhow, Result};
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
-/// Creates a configured git command with scoped safe.directory and target directory set.
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+const GIT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// Creates a hardened git command with sensitive env vars scrubbed and target directory set.
+/// Does NOT override `safe.directory` so git's ownership trust check remains intact.
 fn git_cmd(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
-    let safe_target = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    cmd.arg("-c")
-        .arg(format!("safe.directory={}", safe_target.display()))
-        .arg("-C")
-        .arg(dir);
+    cmd.arg("-C").arg(dir);
+    crate::security::scrub_sensitive_env(&mut cmd);
     cmd
 }
 
 /// Checks if a directory is inside a git work tree.
 pub fn is_git_repo(dir: &Path) -> bool {
-    let output = git_cmd(dir)
-        .arg("rev-parse")
-        .arg("--is-inside-work-tree")
-        .output();
-
-    match output {
-        Ok(out) => out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true",
+    let mut cmd = git_cmd(dir);
+    cmd.arg("rev-parse").arg("--is-inside-work-tree");
+    match crate::security::run_command_bounded(cmd, GIT_TIMEOUT, 4096) {
+        Ok(out) => out.success && String::from_utf8_lossy(&out.stdout).trim() == "true",
         Err(_) => false,
     }
 }
@@ -34,9 +33,12 @@ pub fn get_git_log(
     search_query: Option<&str>,
     limit: usize,
 ) -> Result<String> {
+    let bounded_limit = limit.clamp(1, 200);
     let mut cmd = git_cmd(dir);
     cmd.arg("log");
-    cmd.arg(format!("-n{}", limit));
+    cmd.arg("--no-ext-diff");
+    cmd.arg("--no-textconv");
+    cmd.arg(format!("-n{}", bounded_limit));
     cmd.arg("--pretty=format:%h | %an | %ad | %s");
     cmd.arg("--date=short");
 
@@ -54,17 +56,27 @@ pub fn get_git_log(
         }
     }
 
-    let output = cmd.output()?;
-    if !output.status.success() {
+    let output = crate::security::run_command_bounded(cmd, GIT_TIMEOUT, GIT_MAX_OUTPUT_BYTES)?;
+    if output.timed_out {
+        return Err(anyhow!(
+            "git log timed out after {}s",
+            GIT_TIMEOUT.as_secs()
+        ));
+    }
+    if !output.success {
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(anyhow!("git log failed: {}", err.trim()));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    if output.stdout_truncated {
+        stdout = stdout.trim_end_matches('\u{FFFD}').to_string();
+        stdout.push_str("\n... (git log output truncated at 1 MiB)");
+    }
     if stdout.trim().is_empty() {
         Ok("No matching commits found.".to_string())
     } else {
-        Ok(stdout.to_string())
+        Ok(stdout)
     }
 }
 
@@ -84,19 +96,32 @@ pub fn get_git_blame(
 
     cmd.arg("--").arg(file_path);
 
-    let output = cmd.output()?;
-    if !output.status.success() {
+    let output = crate::security::run_command_bounded(cmd, GIT_TIMEOUT, GIT_MAX_OUTPUT_BYTES)?;
+    if output.timed_out {
+        return Err(anyhow!(
+            "git blame timed out after {}s",
+            GIT_TIMEOUT.as_secs()
+        ));
+    }
+    if !output.success {
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(anyhow!("git blame failed: {}", err.trim()));
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    if output.stdout_truncated {
+        stdout = stdout.trim_end_matches('\u{FFFD}').to_string();
+        stdout.push_str("\n... (git blame output truncated at 1 MiB)");
+    }
+    Ok(stdout)
 }
 
 /// Retrieves git diff (unstaged by default, or staged if `cached == true`).
 pub fn get_git_diff(dir: &Path, file_path: Option<&str>, cached: bool) -> Result<String> {
     let mut cmd = git_cmd(dir);
     cmd.arg("diff");
+    cmd.arg("--no-ext-diff");
+    cmd.arg("--no-textconv");
 
     if cached {
         cmd.arg("--cached");
@@ -109,17 +134,27 @@ pub fn get_git_diff(dir: &Path, file_path: Option<&str>, cached: bool) -> Result
         }
     }
 
-    let output = cmd.output()?;
-    if !output.status.success() {
+    let output = crate::security::run_command_bounded(cmd, GIT_TIMEOUT, GIT_MAX_OUTPUT_BYTES)?;
+    if output.timed_out {
+        return Err(anyhow!(
+            "git diff timed out after {}s",
+            GIT_TIMEOUT.as_secs()
+        ));
+    }
+    if !output.success {
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(anyhow!("git diff failed: {}", err.trim()));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    if output.stdout_truncated {
+        stdout = stdout.trim_end_matches('\u{FFFD}').to_string();
+        stdout.push_str("\n... (git diff output truncated at 1 MiB)");
+    }
     if stdout.trim().is_empty() {
         Ok("No differences detected.".to_string())
     } else {
-        Ok(stdout.to_string())
+        Ok(stdout)
     }
 }
 
@@ -167,12 +202,13 @@ pub fn execute_git_tool(dir: &Path, body: &str) -> String {
     }
 
     if let Some(ref p) = path {
-        let p_path = Path::new(p);
-        if p_path.is_absolute() || p.contains("..") {
-            return format!(
-                "Error: Access denied - path `{}` contains invalid traversal components.",
-                p
-            );
+        if let Err(e) = crate::security::WorkspaceSandbox::sanitize_path_with_mode(
+            Path::new(p),
+            dir,
+            crate::security::SandboxMode::Strict,
+            false,
+        ) {
+            return format!("Error: Access denied - {}", e);
         }
     }
 

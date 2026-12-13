@@ -376,14 +376,21 @@ impl AgentState {
                 self.initial_workspace_dir = canonical.clone();
             }
             security::SandboxMode::User => {
-                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/home"));
-                if let Ok(canon_home) = home.canonicalize() {
-                    if !canonical.starts_with(&canon_home) {
-                        anyhow::bail!(
-                            "Security Sandbox (User): Cannot change directory outside home `{}`",
-                            canon_home.display()
-                        );
-                    }
+                let home = dirs::home_dir().ok_or_else(|| {
+                    anyhow::anyhow!("Security Sandbox (User): Cannot determine user home directory")
+                })?;
+                let canon_home = home.canonicalize().map_err(|e| {
+                    anyhow::anyhow!(
+                        "Security Sandbox (User): Cannot canonicalize user home directory '{}': {}",
+                        home.display(),
+                        e
+                    )
+                })?;
+                if !canonical.starts_with(&canon_home) {
+                    anyhow::bail!(
+                        "Security Sandbox (User): Cannot change directory outside home `{}`",
+                        canon_home.display()
+                    );
                 }
                 self.initial_workspace_dir = canonical.clone();
             }

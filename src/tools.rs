@@ -119,11 +119,23 @@ async fn execute_tool_internal(
                 );
             }
 
-            match cmd_builder.output() {
-                Ok(out) => {
+            let run_result = tokio::task::spawn_blocking(move || {
+                security::run_command_bounded(
+                    cmd_builder,
+                    std::time::Duration::from_secs(120),
+                    1024 * 1024,
+                )
+            })
+            .await;
+
+            match run_result {
+                Ok(Ok(out)) => {
+                    if out.timed_out {
+                        return "Exit Code: -1\nSTDERR:\nCommand timed out after 120s".to_string();
+                    }
                     let mut stdout = String::from_utf8_lossy(&out.stdout).to_string();
                     let mut stderr = String::from_utf8_lossy(&out.stderr).to_string();
-                    let code = out.status.code().unwrap_or(-1);
+                    let code = out.exit_code;
 
                     const MAX_LINES: usize = 300;
                     let stdout_lines: Vec<&str> = stdout.lines().collect();
@@ -133,6 +145,8 @@ async fn execute_tool_internal(
                             stdout_lines[..MAX_LINES].join("\n"),
                             stdout_lines.len()
                         );
+                    } else if out.stdout_truncated {
+                        stdout.push_str("\n... (truncated at 1 MiB)");
                     }
                     let stderr_lines: Vec<&str> = stderr.lines().collect();
                     if stderr_lines.len() > MAX_LINES {
@@ -141,6 +155,8 @@ async fn execute_tool_internal(
                             stderr_lines[..MAX_LINES].join("\n"),
                             stderr_lines.len()
                         );
+                    } else if out.stderr_truncated {
+                        stderr.push_str("\n... (truncated at 1 MiB)");
                     }
 
                     format!(
@@ -148,7 +164,8 @@ async fn execute_tool_internal(
                         code, stdout, stderr
                     )
                 }
-                Err(e) => format!("Failed to execute command: {}", e),
+                Ok(Err(e)) => format!("Failed to execute command: {}", e),
+                Err(e) => format!("Failed to join command task: {}", e),
             }
         }
         "view_file" => {
@@ -788,15 +805,36 @@ async fn execute_tool_internal(
                 }
             }
             match action.as_str() {
-                "create" => match worktree::WorktreeSandbox::new(&state.workspace_dir, &task) {
-                    Ok(sandbox) => {
-                        let banner = worktree::format_sandbox_banner(&sandbox, "Created");
-                        let mut lock = state.active_sandbox.lock_safe();
-                        *lock = Some(sandbox);
-                        banner
+                "create" => {
+                    let repo_root = match worktree::get_repo_root(&state.workspace_dir) {
+                        Some(r) => r,
+                        None => {
+                            return format!(
+                                "Failed to create worktree sandbox: '{}' is not inside a git repository.",
+                                state.workspace_dir.display()
+                            );
+                        }
+                    };
+                    match worktree::WorktreeSandbox::new(&repo_root, &task) {
+                        Ok(sandbox) => {
+                            let mut banner = worktree::format_sandbox_banner(&sandbox, "Created");
+                            let prev = {
+                                let mut lock = state.active_sandbox.lock_safe();
+                                lock.replace(sandbox)
+                            };
+                            if let Some(old) = prev {
+                                if let Err(e) = old.discard() {
+                                    banner.push_str(&format!(
+                                        "\nWarning: failed to discard previous worktree sandbox '{}': {}",
+                                        old.id, e
+                                    ));
+                                }
+                            }
+                            banner
+                        }
+                        Err(e) => format!("Failed to create worktree sandbox: {}", e),
                     }
-                    Err(e) => format!("Failed to create worktree sandbox: {}", e),
-                },
+                }
                 "diff" => {
                     let lock = state.active_sandbox.lock_safe();
                     if let Some(sandbox) = lock.as_ref() {

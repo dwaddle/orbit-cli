@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use colored::*;
 use std::io::{self, Write};
 use std::path::Path;
@@ -25,20 +25,12 @@ pub fn format_colored_diff(diff: &str) -> String {
 }
 
 pub fn get_git_diff(repo_root: &Path, file_path: Option<&str>) -> Result<String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("diff").current_dir(repo_root);
-
-    if let Some(fp) = file_path {
-        cmd.arg(fp);
+    let diff = crate::git_context::get_git_diff(repo_root, file_path, false)?;
+    if diff == "No differences detected." {
+        Ok(String::new())
+    } else {
+        Ok(diff)
     }
-
-    let output = cmd.output()?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!("git diff failed: {}", err));
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 pub fn generate_unified_diff(original: &str, modified: &str, file_name: &str) -> String {
@@ -113,10 +105,27 @@ pub fn prompt_diff_approval(diff: &str, file_name: &str) -> Result<bool> {
     if ans == "y" || ans == "yes" {
         Ok(true)
     } else if ans == "e" || ans == "edit" {
-        let editor = std::env::var("EDITOR").unwrap_or_else(|_| "nano".to_string());
-        println!("Opening {} with {}...", file_name, editor);
-        let _ = Command::new(editor).arg(file_name).status();
-        Ok(true)
+        let editor_str = crate::editor::ExternalEditor::get_editor_command();
+        let parts: Vec<&str> = editor_str.split_whitespace().collect();
+        let (bin, args) = parts
+            .split_first()
+            .ok_or_else(|| anyhow::anyhow!("Empty editor command"))?;
+        println!("Opening {} with {}...", file_name, editor_str);
+        let status = Command::new(bin)
+            .args(args)
+            .arg("--")
+            .arg(file_name)
+            .status()
+            .map_err(|e| anyhow::anyhow!("Failed to spawn editor '{}': {}", editor_str, e))?;
+        if status.success() {
+            Ok(true)
+        } else {
+            println!(
+                "{}",
+                "❌ Editor exited with error; modification rejected.".yellow()
+            );
+            Ok(false)
+        }
     } else {
         println!("{}", "❌ Modification rejected by user.".yellow());
         Ok(false)

@@ -115,22 +115,41 @@ pub async fn handle_slash_command(
                     ),
                 );
             }
-            match cmd_builder.output() {
-                Ok(out) => {
-                    let stdout = state
-                        .secret_redactor
-                        .redact(&String::from_utf8_lossy(&out.stdout));
-                    let stderr = state
-                        .secret_redactor
-                        .redact(&String::from_utf8_lossy(&out.stderr));
-                    if !stdout.is_empty() {
-                        print!("{}", stdout);
-                    }
-                    if !stderr.is_empty() {
-                        eprint!("{}", stderr.red());
+            let run_res = tokio::task::spawn_blocking(move || {
+                security::run_command_bounded(
+                    cmd_builder,
+                    std::time::Duration::from_secs(60),
+                    512 * 1024,
+                )
+            })
+            .await;
+            match run_res {
+                Ok(Ok(out)) => {
+                    if out.timed_out {
+                        eprintln!("{}", "Command timed out after 60s".red());
+                    } else {
+                        let stdout = state
+                            .secret_redactor
+                            .redact(&String::from_utf8_lossy(&out.stdout));
+                        let stderr = state
+                            .secret_redactor
+                            .redact(&String::from_utf8_lossy(&out.stderr));
+                        if !stdout.is_empty() {
+                            print!("{}", stdout);
+                            if out.stdout_truncated {
+                                println!("\n... (stdout truncated at 512 KiB)");
+                            }
+                        }
+                        if !stderr.is_empty() {
+                            eprint!("{}", stderr.red());
+                            if out.stderr_truncated {
+                                eprintln!("\n... (stderr truncated at 512 KiB)");
+                            }
+                        }
                     }
                 }
-                Err(e) => println!("Failed to execute command: {}", e),
+                Ok(Err(e)) => println!("Failed to execute command: {}", e),
+                Err(e) => println!("Failed to join command task: {}", e),
             }
             Ok(CommandAction::Handled)
         }
@@ -335,8 +354,20 @@ pub async fn handle_slash_command(
                     match worktree::WorktreeSandbox::new(&repo_root, &task) {
                         Ok(sandbox) => {
                             println!("{}", worktree::format_sandbox_banner(&sandbox, "Created"));
-                            let mut lock = state.active_sandbox.lock_safe();
-                            *lock = Some(sandbox);
+                            let prev = {
+                                let mut lock = state.active_sandbox.lock_safe();
+                                lock.replace(sandbox)
+                            };
+                            if let Some(old) = prev {
+                                if let Err(e) = old.discard() {
+                                    eprintln!(
+                                        "{} Failed to discard previous worktree sandbox '{}': {}",
+                                        "Warning:".yellow(),
+                                        old.id,
+                                        e
+                                    );
+                                }
+                            }
                         }
                         Err(e) => println!("Error creating sandbox: {}", e),
                     }
@@ -1714,7 +1745,11 @@ pub async fn handle_slash_command(
             if path_str.is_empty() {
                 println!("Usage: /edit <file_path>");
             } else {
-                match editor::ExternalEditor::edit_file(Path::new(path_str), &state.workspace_dir) {
+                match editor::ExternalEditor::edit_file(
+                    Path::new(path_str),
+                    &state.workspace_dir,
+                    state.config.sandbox_mode,
+                ) {
                     Ok(_) => println!("Edited file: {}", path_str),
                     Err(e) => println!("Error spawning editor: {}", e),
                 }
@@ -1764,7 +1799,11 @@ pub async fn handle_slash_command(
                 }
                 "run" => {
                     let test_cmd = parts[1..].join(" ");
-                    match bisect::GitBisect::run_automated(&state.workspace_dir, &test_cmd) {
+                    match bisect::GitBisect::run_automated(
+                        &state.workspace_dir,
+                        &test_cmd,
+                        state.config.sandbox_mode,
+                    ) {
                         Ok(out) => println!("{}", out),
                         Err(e) => println!("Bisect run error: {}", e),
                     }
